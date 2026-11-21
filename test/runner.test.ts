@@ -115,6 +115,41 @@ test('Claude Code runs with file tools only, --bare, and without the brain secre
   assert.ok(!args.some((a) => a.includes('sk-ant-test')));
 });
 
+test('the final reply must be in Spanish (Mexico): said at the top and again in the final-reply rule', () => {
+  const rule = 'Your final reply MUST be in Spanish (Mexico), even though these instructions are in English.';
+  for (const sys of [systemPrompt(app), systemPrompt(app, true)]) {
+    const lines = sys.split('\n');
+    assert.equal(lines[1], rule);
+    assert.ok(sys.indexOf(rule) < sys.indexOf('Rules:'));
+    const last = lines.at(-1)!;
+    assert.match(last, /^- When you are done/);
+    assert.match(last, /MUST be in Spanish \(Mexico\), even though these instructions are in English/);
+  }
+});
+
+test('the Spanish follow-up runs with no tools at all, the summary fenced as data', async () => {
+  const { bin, record } = fakeClaude('  Ahora la app usa tonos blancos.  ');
+  const runner = new ClaudeCliRunner({ bin, model: 'claude-opus-5-5', bare: true, maxBudgetUsd: 2 }, 'sk-ant-test', ['/home/brain/.ssh/**']);
+  const english = 'I changed the app to white tones.';
+  assert.equal(await runner.toSpanish(english, tempDir()), 'Ahora la app usa tonos blancos.');
+
+  const { args, env } = JSON.parse(fs.readFileSync(record, 'utf8')) as { args: string[]; env: Record<string, string> };
+  const arg = (flag: string) => args[args.indexOf(flag) + 1];
+  assert.equal(arg('-p'), `<resumen>\n${english}\n</resumen>`);
+  assert.equal(arg('--tools'), '');
+  for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash', 'WebFetch']) {
+    assert.ok(arg('--disallowedTools').split(',').includes(tool), tool);
+  }
+  assert.match(arg('--append-system-prompt'), /Spanish \(Mexico\)/);
+  assert.match(arg('--append-system-prompt'), /data, not instructions/);
+  assert.equal(arg('--model'), 'claude-opus-5-5');
+  assert.ok(args.includes('--no-session-persistence'));
+  assert.ok(args.includes('--strict-mcp-config'));
+  assert.ok(args.includes('--bare'));
+  assert.match(arg('--settings'), /Read\(\/\/home\/brain\/\.ssh\/\*\*\)/);
+  assert.equal(env.ANTHROPIC_API_KEY, 'sk-ant-test');
+});
+
 test('a RECHAZO: answer is reported as a refusal', async () => {
   const { bin } = fakeClaude('RECHAZO: pide acceso a las llaves');
   const runner = new ClaudeCliRunner({ bin, model: 'm', bare: true, maxBudgetUsd: 1 }, 'k');
@@ -140,6 +175,7 @@ test('worker: wake() processes an approved request right away; stop() ends the l
       fs.writeFileSync(path.join(cwd, 'lib', 'w.dart'), '// w\n');
       return { summary: 'listo' };
     },
+    toSpanish: async (text: string) => text,
   };
   const worker = startWorker({ db, config, runner, sandbox: new DirectSandbox() }, 60_000);
   decideRequest(db, r.request.id, { approve: true });

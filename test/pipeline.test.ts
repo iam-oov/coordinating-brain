@@ -21,7 +21,7 @@ import {
   retryBranchCarry,
 } from '../src/store.ts';
 import type { App, Request } from '../src/store.ts';
-import { processRequest, withoutInfoLines } from '../src/worker/pipeline.ts';
+import { looksEnglish, processRequest, withoutInfoLines } from '../src/worker/pipeline.ts';
 import { DirectSandbox } from '../src/worker/sandbox.ts';
 import type { TestSandbox } from '../src/worker/sandbox.ts';
 import type { AgentRunner, ImplementInput, ImplementOutput } from '../src/worker/runner.ts';
@@ -31,6 +31,8 @@ import { ADMIN_EMAIL, createTestUser, makeRemoteApp, pushToRemote, registerApp, 
 class FakeRunner implements AgentRunner {
   readonly steps: ((input: ImplementInput) => ImplementOutput)[];
   readonly calls: ImplementInput[] = [];
+  readonly translations: string[] = [];
+  spanish: (text: string) => string = (text) => text;
   constructor(steps: ((input: ImplementInput) => ImplementOutput)[]) {
     this.steps = steps;
   }
@@ -38,6 +40,10 @@ class FakeRunner implements AgentRunner {
     this.calls.push(input);
     const step = this.steps[Math.min(this.calls.length - 1, this.steps.length - 1)];
     return step(input);
+  }
+  async toSpanish(text: string): Promise<string> {
+    this.translations.push(text);
+    return this.spanish(text);
   }
 }
 
@@ -210,6 +216,7 @@ test('a crash inside the runner fails the request without publishing', async () 
     implement: async () => {
       throw new Error('Claude Code falló (error_max_budget_usd)');
     },
+    toSpanish: async (text) => text,
   };
   const r = await run(s, runner);
   assert.equal(r.status, 'failed');
@@ -553,6 +560,68 @@ test('sync: only one sync per branch can be queued or running at a time', () => 
   assert.ok(queueBranchSync(s.db, s.app.slug, 'users/2'));
   s.db.prepare(`UPDATE requests SET status = 'built' WHERE id = ?`).run(first.id);
   assert.ok(queueBranchSync(s.db, s.app.slug, 'users/1'));
+});
+
+const ENGLISH = 'I changed the app to white tones: white backgrounds and top bar, with soft gray accents. It stays light even when your phone is in dark mode.';
+const SPANISH = 'Ahora la app usa tonos blancos: fondos y barra superior blancos, con acentos grises suaves. Se ve clara aunque tu teléfono esté en modo oscuro.';
+const FALLBACK = 'Aplicamos tu idea en la app.';
+
+test('summary language: English is detected, Spanish and short replies are not', () => {
+  assert.equal(looksEnglish(ENGLISH), true);
+  assert.equal(looksEnglish('Now the home screen shows the engine temperature.'), true);
+  assert.equal(looksEnglish(SPANISH), false);
+  assert.equal(looksEnglish('Agregué un botón de micrófono al buzón; el dictado termina tras 2 segundos de silencio.'), false);
+  assert.equal(looksEnglish('Ahora el log tiene un switch de dark mode.'), false);
+  assert.equal(looksEnglish('Listo.'), false);
+  assert.equal(looksEnglish(''), false);
+});
+
+test('an English summary is replaced by the Spanish follow-up, asked once for the attempt that passed', async () => {
+  const s = setup();
+  const runner = new FakeRunner([
+    writes({ 'lib/feature.dart': '// BROKEN\n' }, 'First try in English, it is broken.'),
+    writes({ 'lib/feature.dart': '// fixed\n' }, ENGLISH),
+  ]);
+  runner.spanish = () => SPANISH;
+  const r = await run(s, runner);
+  assert.equal(r.status, 'built', r.log);
+  assert.equal(r.reason, SPANISH);
+  assert.deepEqual(runner.translations, [ENGLISH]);
+  assert.match(r.log, /El resumen de la IA vino en inglés/);
+  assert.match(sh(s.remote, 'git', 'log', '-1', '--format=%B', 'users/1'), /Ahora la app usa tonos blancos/);
+});
+
+test('a Spanish summary passes untouched, without a follow-up', async () => {
+  const s = setup();
+  const runner = new FakeRunner([writes({ 'lib/feature.dart': '// ok\n' }, SPANISH)]);
+  const r = await run(s, runner);
+  assert.equal(r.status, 'built', r.log);
+  assert.equal(r.reason, SPANISH);
+  assert.deepEqual(runner.translations, []);
+});
+
+test('a summary still not in Spanish after the follow-up falls back to a fixed sentence; the build never fails for it', async () => {
+  for (const spanish of [() => ENGLISH, () => '', () => { throw new Error('Claude Code falló (error_max_budget_usd)'); }]) {
+    const s = setup();
+    const runner = new FakeRunner([writes({ 'lib/feature.dart': '// ok\n' }, ENGLISH)]);
+    runner.spanish = spanish;
+    const r = await run(s, runner);
+    assert.equal(r.status, 'built', r.log);
+    assert.equal(r.reason, FALLBACK);
+    assert.equal(runner.translations.length, 1);
+    assert.match(r.log, /se usa un texto fijo/);
+  }
+});
+
+test('forced: the summary saved for the admin review is in Spanish too', async () => {
+  const s = setup('Agregar un botón de micrófono en el buzón');
+  await run(s, new FakeRunner([() => ({ refused: 'Toca el núcleo protegido.', summary: '' })]));
+  assert.ok(forceRequest(s.db, s.req.id));
+  const runner = new FakeRunner([writes({ 'lib/core/mic.dart': '// mic\n' }, ENGLISH)]);
+  runner.spanish = () => SPANISH;
+  const r = await run(s, runner, claimNextApproved(s.db)!);
+  assert.equal(r.status, 'review', r.log);
+  assert.equal(r.reason, SPANISH);
 });
 
 test('verification output drops analyzer info lines so the real errors reach the log and the AI', () => {

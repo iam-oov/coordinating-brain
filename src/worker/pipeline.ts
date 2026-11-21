@@ -335,10 +335,34 @@ async function implementWithRetries(job: Job, mode: 'review' | 'publish'): Promi
 
     if (mode === 'publish') await bumpVersion(deps.db, app, dir, log);
     const check = await verify(job, mode === 'publish');
-    if (check.ok) return out.summary || 'Cambio implementado.';
+    if (check.ok) return spanishSummary(job, out.summary || 'Cambio implementado.');
     feedback = check.feedback;
   }
   throw new Stop('failed', `No pasó la verificación después de ${MAX_ATTEMPTS} intentos.`);
+}
+
+const SPANISH_FALLBACK = 'Aplicamos tu idea en la app.';
+const ENGLISH_WORDS = new Set(['the', 'and', 'your', 'with', 'it', 'is', 'i', 'you', 'to', 'of', 'in', 'on', 'for', 'now', 'when', 'this', 'that', 'are', 'was']);
+const SPANISH_WORDS = new Set(['el', 'la', 'los', 'las', 'de', 'del', 'al', 'que', 'y', 'tu', 'su', 'con', 'en', 'un', 'una', 'para', 'por', 'ahora', 'se', 'es', 'lo']);
+
+export function looksEnglish(text: string): boolean {
+  const words = text.toLowerCase().match(/\p{L}+/gu) ?? [];
+  const english = words.filter((w) => ENGLISH_WORDS.has(w)).length;
+  const spanish = words.filter((w) => SPANISH_WORDS.has(w)).length;
+  return english > spanish;
+}
+
+async function spanishSummary({ deps, dir, log }: Job, summary: string): Promise<string> {
+  if (!looksEnglish(summary)) return summary;
+  log('El resumen de la IA vino en inglés; se pide en español');
+  try {
+    const spanish = (await deps.runner.toSpanish(summary, dir)).trim();
+    if (spanish && !looksEnglish(spanish)) return spanish;
+    log('El resumen seguía sin estar en español; se usa un texto fijo');
+  } catch (e) {
+    log(`No se pudo pedir el resumen en español (${(e as Error).message}); se usa un texto fijo`);
+  }
+  return SPANISH_FALLBACK;
 }
 
 export function withoutInfoLines(output: string): string {
