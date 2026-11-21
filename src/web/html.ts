@@ -515,6 +515,32 @@ export function richText(text: string): Raw {
   );
 }
 
+function stripEmphasis(text: string): string {
+  return text
+    .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '$1')
+    .replace(/(^|[^\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])/g, '$1$2');
+}
+
+function plainLine(line: string): string {
+  return line
+    .replace(/^\s*#{1,6}\s+/, '')
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '')
+    .split(/(`[^`\n]+`)/)
+    .map((part, i) => (i % 2 ? part.slice(1, -1) : stripEmphasis(part)))
+    .join('')
+    .trim();
+}
+
+export function plainText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*```/.test(line))
+    .map(plainLine)
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function richTextRows(text: string, charsPerRow = 72): number {
   return noteLines(text).reduce((rows, line) => rows + Math.max(1, Math.ceil(line.replaceAll('`', '').length / charsPerRow)), 0);
 }

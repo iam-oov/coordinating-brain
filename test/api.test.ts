@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { buildServer } from '../src/server.ts';
 import { addBuild, getRequest, getUser, listRequests, saveReview, upsertApp } from '../src/store.ts';
-import { FORCED_LOG_LINE, RETRY_LOG_PREFIX, capitalizeFirst, fmtWhen, newestFirst, parseLog, richText, splitRuns, timeTag } from '../src/web/html.ts';
+import { FORCED_LOG_LINE, RETRY_LOG_PREFIX, capitalizeFirst, fmtWhen, newestFirst, parseLog, plainText, richText, splitRuns, timeTag } from '../src/web/html.ts';
 import type { TimeFormat } from '../src/web/html.ts';
 import { JEEP_OBD2 } from '../src/apps.ts';
 import type { App } from '../src/store.ts';
@@ -739,6 +739,53 @@ test('AI summaries keep a safe markdown subset: no bold markers, code spans, one
   );
   assert.equal(String(richText('Usa `<script>alert(1)</script>` y `a`b')), 'Usa <code>&lt;script&gt;alert(1)&lt;/script&gt;</code> y <code>a</code>b');
   assert.equal(String(richText('```dart\nfinal x = 1;\n```')), 'final x = 1;');
+});
+
+const MAILBOX_SUMMARY = [
+  '## Qué corregí',
+  '- Agregué `speech_to_text` en `pubspec.yaml`',
+  '- Declaré `<queries>` en el *manifest* de **Android**',
+  '',
+  '',
+  '',
+  '**Por qué:**',
+  '1. El dictado no arrancaba',
+  '2) Ahora sí',
+  '```xml',
+  '<queries/>',
+  '```',
+].join('\n');
+
+test('plainText drops markdown for the app: code spans, bold, italics, list markers; keeps lines and paragraphs', () => {
+  assert.equal(
+    plainText(MAILBOX_SUMMARY),
+    'Qué corregí\nAgregué speech_to_text en pubspec.yaml\nDeclaré <queries> en el manifest de Android\n\nPor qué:\nEl dictado no arrancaba\nAhora sí\n<queries/>',
+  );
+  // Asterisks that are not emphasis, and anything inside a code span, stay as written.
+  assert.equal(plainText('Cuesta 2 * 3; `a*b*c` y `lib/**/x.dart`; *énfasis*.'), 'Cuesta 2 * 3; a*b*c y lib/**/x.dart; énfasis.');
+  assert.equal(plainText('* viñeta\n• otra\n   - anidada con **negrita** y *cursiva*'), 'viñeta\notra\nanidada con negrita y cursiva');
+  assert.equal(plainText('Sin formato.\n\nSegundo párrafo.'), 'Sin formato.\n\nSegundo párrafo.');
+});
+
+test('the app API sends AI summaries as plain text while the stored reason and the web keep the markdown', async () => {
+  const s = await setup();
+  const auth = await bearer(s, OSVALDO);
+  const id = insertIdea(s, { text: 'Dictar en el buzón', status: 'built', reason: MAILBOX_SUMMARY, finishedAt: 1 });
+  insertIdea(s, { text: 'Idea sin resumen', status: 'pending', createdAt: 1 });
+
+  const res = await s.server.inject({ method: 'GET', url: '/api/apps/demo/requests', headers: auth });
+  assert.equal(res.statusCode, 200);
+  const { requests } = res.json() as { requests: { id: number; reason: string | null }[] };
+  const summary = requests.find((r) => r.id === id)!.reason!;
+  assert.equal(summary, plainText(MAILBOX_SUMMARY));
+  assert.doesNotMatch(summary, /[`*]|^\s*(?:-|\d+[.)]) /m);
+  assert.match(summary, /\n\nPor qué:\n/);
+  assert.equal(requests.find((r) => r.id !== id)!.reason, null);
+
+  assert.equal(getRequest(s.db, id)!.reason, MAILBOX_SUMMARY);
+  const { cookie } = await webLogin(s, OSVALDO);
+  const portal = (await s.server.inject({ method: 'GET', url: '/apks?app=demo', headers: { cookie } })).body;
+  assert.match(portal, /Agregué <code>speech_to_text<\/code> en <code>pubspec\.yaml<\/code>/);
 });
 
 test('long AI summaries are clamped with a no-JS Show more toggle in the portal and the admin', async () => {
