@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { WebSocketServer } from 'ws';
 
 import type { AgentKind, AgyConfig, Config } from './config.ts';
 import { isAdminEmail } from './config.ts';
@@ -34,6 +35,7 @@ import {
   createRevertRequest,
   decideRequest,
   decideReview,
+  finishVoiceCall,
   forceRequest,
   getApp,
   getAppSettingsOverride,
@@ -42,12 +44,14 @@ import {
   getRequest,
   getUsageSummary,
   getUser,
+  getVoiceCall,
   grantApps,
   latestBuildFor,
   latestBuildOn,
   listApps,
   listBuilds,
   listRequests,
+  listVoiceCallsForUserApp,
   awaitsBranchCarry,
   isUserBranch,
   queueBranchSync,
@@ -56,9 +60,13 @@ import {
   saveAppSettingsOverride,
   saveBrainSettings,
   upsertGoogleUser,
+  upsertPushToken,
   userBranch,
   userCanUseApp,
 } from './store.ts';
+import type { PushNotifier } from './push/fcm.ts';
+import { runVoiceCallSession } from './voice/callSession.ts';
+import type { GeminiLiveConnector } from './voice/geminiLive.ts';
 import { appPage } from './web/catalog.ts';
 import { errorMessage, flagLabel } from './web/copy.ts';
 import { FAVICON_SVG, ICONS } from './web/icons.ts';
@@ -120,6 +128,8 @@ export interface ServerDeps {
   db: Db;
   google?: GoogleAuth;
   safetyClassifier?: SafetyClassifier;
+  push?: PushNotifier;
+  geminiConnector?: GeminiLiveConnector;
   wakeWorker?: () => void;
 }
 
@@ -173,9 +183,10 @@ function appJson(db: Db, a: App, uid: number) {
 
 // -------------------------------------------------------------- server
 
-export function buildServer({ config, db, google, safetyClassifier, wakeWorker }: ServerDeps): FastifyInstance {
+export function buildServer({ config, db, google, safetyClassifier, push, geminiConnector, wakeWorker }: ServerDeps): FastifyInstance {
   const classifier = safetyClassifier ?? createAnthropicSafetyClassifier('', config.classifierModel);
   const app = Fastify({ trustProxy: config.trustProxy, logger: false, bodyLimit: 64 * 1024 });
+  const voiceWss = new WebSocketServer({ noServer: true });
 
   async function submitUserRequest(uid: number, slug: string, text: string) {
     const pre = moderate(text);
@@ -198,10 +209,20 @@ export function buildServer({ config, db, google, safetyClassifier, wakeWorker }
       });
     }
     if (verdict.verdict === 'review') {
-      return createRequest(db, uid, slug, text, Date.now(), {
+      const created = createRequest(db, uid, slug, text, Date.now(), {
         status: 'pending',
         extraFlags: verdict.reason ? [verdict.reason] : ['requiere revisión manual'],
       });
+      if (created.ok) {
+        void push?.notifyRequestEvent({
+          userId: uid,
+          appSlug: slug,
+          requestId: created.request.id,
+          event: 'review',
+          reason: verdict.reason || 'Tu solicitud requiere revisión manual.',
+        });
+      }
+      return created;
     }
     const created = createRequest(db, uid, slug, text, Date.now(), { status: 'approved' });
     if (created.ok) wakeWorker?.();
@@ -368,6 +389,94 @@ export function buildServer({ config, db, google, safetyClassifier, wakeWorker }
     if (!latestBuildFor(db, a, uid)) return reply.code(404).send({ error: 'Todavía no tienes una versión propia de esta app.' });
     const token = createDownloadToken(db, uid, req.params.slug);
     return { url: `${config.publicUrl}/apks/${req.params.slug}/latest.apk?dl=${token}` };
+  });
+
+  app.get<{ Querystring: { app?: string } }>('/api/push/config', async (req, reply) => {
+    const uid = apiUser(req, reply);
+    if (uid === null) return reply;
+    const slug = String(req.query.app ?? '').trim();
+    if (!slug || !allowedApp(uid, slug, reply)) return reply;
+    const fcm = push?.clientConfig(slug) ?? null;
+    return {
+      configured: Boolean(push?.enabled && fcm),
+      voiceConfigured: Boolean(config.voice.geminiApiKey),
+      fcm,
+    };
+  });
+
+  app.post('/api/devices/push-token', async (req, reply) => {
+    const uid = apiUser(req, reply);
+    if (uid === null) return reply;
+    const body = (req.body ?? {}) as { app?: unknown; token?: unknown; platform?: unknown };
+    const slug = typeof body.app === 'string' ? body.app.trim() : '';
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    const platform = typeof body.platform === 'string' && body.platform.trim() ? body.platform.trim() : 'android';
+    if (!slug || !allowedApp(uid, slug, reply)) return reply;
+    if (!token || token.length > 512) return reply.code(400).send({ error: 'Token FCM inválido.' });
+    upsertPushToken(db, uid, slug, token, platform);
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/calls/:id/decline', async (req, reply) => {
+    const uid = apiUser(req, reply);
+    if (uid === null) return reply;
+    const call = getVoiceCall(db, req.params.id);
+    if (!call || call.userId !== uid) return reply.code(404).send({ error: 'Llamada no encontrada.' });
+    finishVoiceCall(db, call.id, 'declined');
+    return { ok: true };
+  });
+
+  app.get<{ Params: { slug: string } }>('/api/apps/:slug/calls', async (req, reply) => {
+    const uid = apiUser(req, reply);
+    if (uid === null) return reply;
+    if (!allowedApp(uid, req.params.slug, reply)) return reply;
+    return { calls: listVoiceCallsForUserApp(db, uid, req.params.slug, 10) };
+  });
+
+  app.server.on('upgrade', (req, socket, head) => {
+    const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const match = /^\/api\/apps\/([^/]+)\/voice$/.exec(parsedUrl.pathname);
+    if (!match) return;
+
+    const slug = decodeURIComponent(match[1]);
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : parsedUrl.searchParams.get('token')?.trim() ?? '';
+    const session = getSession(db, token);
+    if (!session?.userId) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const targetApp = getApp(db, slug);
+    if (!targetApp || !userCanUseApp(db, session.userId, slug)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const incomingCallId = parsedUrl.searchParams.get('callId')?.trim() || undefined;
+    voiceWss.handleUpgrade(req, socket, head, (ws) => {
+      void runVoiceCallSession(ws, {
+        db,
+        config,
+        app: targetApp,
+        userId: session.userId!,
+        isAdmin: session.isAdmin,
+        incomingCallId,
+        submitRequest: submitUserRequest,
+        wakeWorker,
+        connector: geminiConnector,
+      });
+    });
+  });
+
+  app.addHook('onClose', async () => {
+    for (const client of voiceWss.clients) {
+      client.close(1001, 'server_shutdown');
+    }
+    voiceWss.close();
   });
 
   // --------------------------------------------------------- portal
@@ -1040,6 +1149,7 @@ export function buildServer({ config, db, google, safetyClassifier, wakeWorker }
       'claude-sonnet-5-5-high',
     ];
     const efforts: AgyConfig['effort'][] = ['low', 'medium', 'high', 'xhigh'];
+    const geminiVoices = ['Charon', 'Kore', 'Puck', 'Fenrir', 'Aoede'];
     return html`
       <details class="card fold" id="config">
         <summary>
@@ -1047,6 +1157,7 @@ export function buildServer({ config, db, google, safetyClassifier, wakeWorker }
             Config &amp; Usage
             <span class="status">${settings.agent === 'agy' ? `agy · ${settings.agyModel}` : `claude · ${settings.claudeModel}`}</span>
             <span class="status">${settings.autoApprove ? 'Auto-approve ON' : 'Manual approval'}</span>
+            <span class="status">${config.voice.geminiApiKey ? 'Voice ON' : 'Voice OFF'} · ${push?.enabled ? 'FCM ON' : 'FCM OFF'}</span>
             <span class="status">$${usage.monthCostUsd.toFixed(2)} / $${usage.monthlyBudgetUsd.toFixed(0)}</span>
           </h2>
           ${ICONS.more}
@@ -1104,6 +1215,30 @@ export function buildServer({ config, db, google, safetyClassifier, wakeWorker }
             <label>
               <span class="muted">Monthly budget (USD)</span>
               <input name="monthlyBudgetUsd" type="number" step="5" min="0" value="${settings.monthlyBudgetUsd}">
+            </label>
+            <label>
+              <span class="muted">Ring on build ready</span>
+              <select name="ringOnBuilt">
+                <option value="1" ${settings.ringOnBuilt ? 'selected' : ''}>Ring call (FCM)</option>
+                <option value="0" ${!settings.ringOnBuilt ? 'selected' : ''}>Silent notification</option>
+              </select>
+            </label>
+            <label>
+              <span class="muted">Ring on fail / review</span>
+              <select name="ringOnReviewOrFail">
+                <option value="1" ${settings.ringOnReviewOrFail ? 'selected' : ''}>Ring call (FCM)</option>
+                <option value="0" ${!settings.ringOnReviewOrFail ? 'selected' : ''}>Off</option>
+              </select>
+            </label>
+            <label>
+              <span class="muted">Gemini Live model</span>
+              <input name="geminiLiveModel" value="${settings.geminiLiveModel}">
+            </label>
+            <label>
+              <span class="muted">Gemini voice</span>
+              <select name="geminiVoice">
+                ${geminiVoices.map((v) => html`<option value="${v}" ${settings.geminiVoice === v ? 'selected' : ''}>${v}</option>`)}
+              </select>
             </label>
             <div><button type="submit">Save global config</button></div>
           </form>
@@ -1165,6 +1300,10 @@ export function buildServer({ config, db, google, safetyClassifier, wakeWorker }
       agyEffort,
       autoApprove: body.autoApprove === '1' ? true : body.autoApprove === '0' ? false : undefined,
       monthlyBudgetUsd: body.monthlyBudgetUsd !== undefined ? Number(body.monthlyBudgetUsd) : undefined,
+      ringOnBuilt: body.ringOnBuilt === '1' ? true : body.ringOnBuilt === '0' ? false : undefined,
+      ringOnReviewOrFail: body.ringOnReviewOrFail === '1' ? true : body.ringOnReviewOrFail === '0' ? false : undefined,
+      geminiLiveModel: typeof body.geminiLiveModel === 'string' ? body.geminiLiveModel : undefined,
+      geminiVoice: typeof body.geminiVoice === 'string' ? body.geminiVoice : undefined,
     });
     return reply.redirect('/admin#config', 303);
   });

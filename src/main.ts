@@ -2,6 +2,7 @@ import { loadConfig } from './config.ts';
 import { openDb } from './db.ts';
 import { createGoogleCodeExchange, createGoogleVerifier } from './google.ts';
 import type { GoogleAuth } from './google.ts';
+import { createPushNotifier } from './push/fcm.ts';
 import { buildServer } from './server.ts';
 import { requeueStuck } from './store.ts';
 import { DynamicAgentRunner } from './worker/dynamicRunner.ts';
@@ -31,6 +32,7 @@ if (webClientId && webClientSecret) {
 if (config.adminEmails.length === 0) console.warn('ADMIN_EMAILS is empty: nobody can open /admin.');
 
 const apiKey = process.env.ANTHROPIC_API_KEY ?? '';
+const push = createPushNotifier(db, config);
 let worker: WorkerHandle | null = null;
 if (config.workerEnabled && !config.sandbox) {
   console.warn('SANDBOX is not set (systemd or none): the worker stays off.');
@@ -41,15 +43,17 @@ if (config.workerEnabled && !config.sandbox) {
   const sandbox = config.sandbox === 'systemd' ? new SystemdSandbox(config.sandboxDir, 'systemctl', sharedCaches) : new DirectSandbox();
   if (config.sandbox === 'none') console.warn('SANDBOX=none: the AI-written tests run without isolation.');
   worker = startWorker(
-    { db, config, sandbox, runner: new DynamicAgentRunner(db, config, apiKey, secrets) },
+    { db, config, sandbox, push, runner: new DynamicAgentRunner(db, config, apiKey, secrets) },
     config.workerPollMs,
   );
 }
 
 const safetyClassifier = createAnthropicSafetyClassifier(apiKey, config.classifierModel);
-const server = buildServer({ config, db, google, safetyClassifier, wakeWorker: () => worker?.wake() });
+const server = buildServer({ config, db, google, safetyClassifier, push, wakeWorker: () => worker?.wake() });
 await server.listen({ port: config.port, host: config.host });
-console.log(`coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'})`);
+console.log(
+  `coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'}, push ${push.enabled ? 'fcm' : 'off'}, voice ${config.voice.geminiApiKey ? 'gemini-live' : 'off'})`,
+);
 
 async function shutdown(signal: string) {
   console.log(`${signal}: shutting down after the current request…`);

@@ -18,6 +18,7 @@ import {
 } from '../store.ts';
 import { checkDiff, gateRules } from './diffGate.ts';
 import { git, run, runShell, tail } from './exec.ts';
+import type { PushNotifier } from '../push/fcm.ts';
 import type { AgentRunner } from './runner.ts';
 import type { TestSandbox } from './sandbox.ts';
 
@@ -29,6 +30,7 @@ export interface PipelineDeps {
   config: Config;
   runner: AgentRunner;
   sandbox: TestSandbox;
+  push?: PushNotifier;
 }
 
 class Stop extends Error {
@@ -90,11 +92,30 @@ export async function processRequest(deps: PipelineDeps, req: Request): Promise<
       }
     }
     finishRequest(db, req.id, 'built', summary);
+    const built = buildForRequest(db, req.id, req.branch) ?? buildForRequest(db, req.id);
+    await deps.push?.notifyRequestEvent({
+      userId: req.userId,
+      appSlug: req.appSlug,
+      requestId: req.id,
+      event: 'built',
+      reason: summary,
+      versionCode: built?.versionCode ?? null,
+    });
   } catch (e) {
     const stop = e instanceof Stop ? e : null;
     const reason = stop ? stop.message : `Error inesperado: ${(e as Error).message}`;
+    const finalStatus = stop?.status ?? 'failed';
     log(`Terminado sin publicar: ${reason}`);
-    finishRequest(db, req.id, stop?.status ?? 'failed', reason.slice(0, 1000));
+    finishRequest(db, req.id, finalStatus, reason.slice(0, 1000));
+    if (finalStatus === 'failed') {
+      await deps.push?.notifyRequestEvent({
+        userId: req.userId,
+        appSlug: req.appSlug,
+        requestId: req.id,
+        event: 'failed',
+        reason: reason.slice(0, 220),
+      });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -164,6 +185,13 @@ async function prepareReview(job: Job): Promise<void> {
   if (diff.code !== 0) throw new Error(`git diff failed: ${tail(diff.output, 500)}`);
   saveReview(deps.db, req.id, diff.output, summary);
   log('Pruebas aprobadas en el sandbox. Espera la revisión del diff en /admin antes de compilar y publicar.');
+  await deps.push?.notifyRequestEvent({
+    userId: req.userId,
+    appSlug: req.appSlug,
+    requestId: req.id,
+    event: 'review',
+    reason: summary,
+  });
 }
 
 async function applyReviewedPatch({ req, dir, log }: Job): Promise<void> {

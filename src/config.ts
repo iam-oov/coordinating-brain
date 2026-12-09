@@ -15,6 +15,19 @@ export interface AgyConfig {
   effort: 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }
 
+export interface VoiceConfig {
+  geminiApiKey: string;
+  model: string;
+  voice: string;
+  ringOnBuilt: boolean;
+  ringOnReviewOrFail: boolean;
+}
+
+export interface FcmConfig {
+  serviceAccountFile: string;
+  googleServicesFile: string;
+}
+
 export interface Config {
   port: number;
   host: string;
@@ -37,6 +50,8 @@ export interface Config {
   classifierModel: string;
   claude: ClaudeConfig;
   agy: AgyConfig;
+  voice: VoiceConfig;
+  fcm: FcmConfig;
   gitAuthorName: string;
   gitAuthorEmail: string;
 }
@@ -99,6 +114,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       bin: env.AGY_BIN ?? 'agy',
       model: env.AGY_MODEL ?? 'gemini-4-neon-high',
       effort: agyEffort(env.AGY_EFFORT),
+    },
+    voice: {
+      geminiApiKey: env.GEMINI_API_KEY ?? '',
+      model: env.GEMINI_LIVE_MODEL ?? 'gemini-3.8-live',
+      voice: env.GEMINI_VOICE ?? 'Charon',
+      ringOnBuilt: env.RING_ON_BUILT !== '0',
+      ringOnReviewOrFail: env.RING_ON_REVIEW_OR_FAIL !== '0',
+    },
+    fcm: {
+      serviceAccountFile: env.FCM_SERVICE_ACCOUNT_FILE ?? '',
+      googleServicesFile: env.FCM_GOOGLE_SERVICES_FILE ?? '',
     },
     gitAuthorName: env.GIT_AUTHOR_NAME ?? 'coordinating-brain[bot]',
     gitAuthorEmail: env.GIT_AUTHOR_EMAIL ?? 'coordinating-brain@users.noreply.github.com',

@@ -665,6 +665,10 @@ export interface BrainSettings {
   agyEffort: AgyConfig['effort'];
   autoApprove: boolean;
   monthlyBudgetUsd: number;
+  ringOnBuilt: boolean;
+  ringOnReviewOrFail: boolean;
+  geminiLiveModel: string;
+  geminiVoice: string;
 }
 
 export interface AppSettingsOverride {
@@ -734,6 +738,10 @@ export function getBrainSettings(db: Db, config: Config): BrainSettings {
   const agyEffortRaw = readRawSetting(db, 'agy_effort');
   const autoApproveRaw = readRawSetting(db, 'auto_approve');
   const monthlyBudgetRaw = readRawSetting(db, 'monthly_budget_usd');
+  const ringOnBuiltRaw = readRawSetting(db, 'ring_on_built');
+  const ringOnReviewOrFailRaw = readRawSetting(db, 'ring_on_review_or_fail');
+  const geminiLiveModel = readRawSetting(db, 'gemini_live_model') || config.voice.model;
+  const geminiVoice = readRawSetting(db, 'gemini_voice') || config.voice.voice;
 
   const agent: AgentKind = agentRaw === 'agy' ? 'agy' : agentRaw === 'claude' ? 'claude' : config.defaultAgent;
   const agyEffort: AgyConfig['effort'] =
@@ -748,6 +756,8 @@ export function getBrainSettings(db: Db, config: Config): BrainSettings {
   const claudeMaxBudgetUsd = claudeBudgetRaw !== null && Number(claudeBudgetRaw) > 0 ? Number(claudeBudgetRaw) : config.claude.maxBudgetUsd;
   const monthlyBudgetUsd = monthlyBudgetRaw !== null && Number(monthlyBudgetRaw) >= 0 ? Number(monthlyBudgetRaw) : config.monthlyBudgetUsd;
   const autoApprove = autoApproveRaw === null ? config.autoApprove : autoApproveRaw === '1';
+  const ringOnBuilt = ringOnBuiltRaw === null ? config.voice.ringOnBuilt : ringOnBuiltRaw === '1';
+  const ringOnReviewOrFail = ringOnReviewOrFailRaw === null ? config.voice.ringOnReviewOrFail : ringOnReviewOrFailRaw === '1';
 
   return {
     agent,
@@ -757,6 +767,10 @@ export function getBrainSettings(db: Db, config: Config): BrainSettings {
     agyEffort,
     autoApprove,
     monthlyBudgetUsd,
+    ringOnBuilt,
+    ringOnReviewOrFail,
+    geminiLiveModel,
+    geminiVoice,
   };
 }
 
@@ -772,6 +786,16 @@ export function saveBrainSettings(db: Db, patch: Partial<BrainSettings>, now = D
     if (patch.autoApprove !== undefined) writeRawSetting(db, 'auto_approve', patch.autoApprove ? '1' : '0', now);
     if (patch.monthlyBudgetUsd !== undefined && Number.isFinite(patch.monthlyBudgetUsd) && patch.monthlyBudgetUsd >= 0) {
       writeRawSetting(db, 'monthly_budget_usd', String(patch.monthlyBudgetUsd), now);
+    }
+    if (patch.ringOnBuilt !== undefined) writeRawSetting(db, 'ring_on_built', patch.ringOnBuilt ? '1' : '0', now);
+    if (patch.ringOnReviewOrFail !== undefined) {
+      writeRawSetting(db, 'ring_on_review_or_fail', patch.ringOnReviewOrFail ? '1' : '0', now);
+    }
+    if (patch.geminiLiveModel !== undefined && patch.geminiLiveModel.trim()) {
+      writeRawSetting(db, 'gemini_live_model', patch.geminiLiveModel.trim(), now);
+    }
+    if (patch.geminiVoice !== undefined && patch.geminiVoice.trim()) {
+      writeRawSetting(db, 'gemini_voice', patch.geminiVoice.trim(), now);
     }
   });
 }
@@ -868,4 +892,191 @@ export function getUsageSummary(db: Db, config: Config, now = Date.now()): Usage
     byAgent,
     byApp,
   };
+}
+
+export interface DevicePushToken {
+  id: number;
+  userId: number;
+  appSlug: string;
+  platform: string;
+  token: string;
+  updatedAt: number;
+}
+
+export type VoiceCallDirection = 'outbound' | 'inbound';
+export type VoiceCallStatus = 'ringing' | 'active' | 'ended' | 'declined' | 'missed';
+
+export interface VoiceCall {
+  id: string;
+  appSlug: string;
+  userId: number;
+  requestId: number | null;
+  direction: VoiceCallDirection;
+  triggerEvent: string;
+  reason: string;
+  status: VoiceCallStatus;
+  transcript: string;
+  createdAt: number;
+  answeredAt: number | null;
+  endedAt: number | null;
+}
+
+type PushTokenRow = {
+  id: number;
+  user_id: number;
+  app_slug: string;
+  platform: string;
+  token: string;
+  updated_at: number;
+};
+
+type VoiceCallRow = {
+  id: string;
+  app_slug: string;
+  user_id: number;
+  request_id: number | null;
+  direction: VoiceCallDirection;
+  trigger_event: string;
+  reason: string;
+  status: VoiceCallStatus;
+  transcript: string;
+  created_at: number;
+  answered_at: number | null;
+  ended_at: number | null;
+};
+
+function toVoiceCall(r: VoiceCallRow): VoiceCall {
+  return {
+    id: r.id,
+    appSlug: r.app_slug,
+    userId: r.user_id,
+    requestId: r.request_id,
+    direction: r.direction,
+    triggerEvent: r.trigger_event,
+    reason: r.reason,
+    status: r.status,
+    transcript: r.transcript,
+    createdAt: r.created_at,
+    answeredAt: r.answered_at,
+    endedAt: r.ended_at,
+  };
+}
+
+export function upsertPushToken(
+  db: Db,
+  userId: number,
+  appSlug: string,
+  token: string,
+  platform = 'android',
+  now = Date.now(),
+): void {
+  const clean = token.trim();
+  if (!clean) return;
+  db.prepare(
+    `INSERT INTO device_push_tokens (user_id, app_slug, platform, token, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, app_slug, token) DO UPDATE SET updated_at = excluded.updated_at, platform = excluded.platform`,
+  ).run(userId, appSlug, platform, clean, now);
+}
+
+export function listPushTokens(db: Db, userId: number, appSlug: string): DevicePushToken[] {
+  const rows = db
+    .prepare('SELECT * FROM device_push_tokens WHERE user_id = ? AND app_slug = ? ORDER BY updated_at DESC')
+    .all(userId, appSlug) as unknown as PushTokenRow[];
+  return rows.map((r) => ({
+    id: r.id,
+    userId: r.user_id,
+    appSlug: r.app_slug,
+    platform: r.platform,
+    token: r.token,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export function deletePushToken(db: Db, token: string): void {
+  db.prepare('DELETE FROM device_push_tokens WHERE token = ?').run(token);
+}
+
+export function createVoiceCall(
+  db: Db,
+  input: {
+    id: string;
+    appSlug: string;
+    userId: number;
+    requestId?: number | null;
+    direction: VoiceCallDirection;
+    triggerEvent?: string;
+    reason?: string;
+    status?: VoiceCallStatus;
+  },
+  now = Date.now(),
+): VoiceCall {
+  const status = input.status ?? (input.direction === 'inbound' ? 'ringing' : 'active');
+  const answeredAt = status === 'active' ? now : null;
+  db.prepare(
+    `INSERT INTO voice_calls (id, app_slug, user_id, request_id, direction, trigger_event, reason, status, transcript, created_at, answered_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`,
+  ).run(
+    input.id,
+    input.appSlug,
+    input.userId,
+    input.requestId ?? null,
+    input.direction,
+    input.triggerEvent ?? (input.direction === 'inbound' ? 'update' : 'user_call'),
+    input.reason ?? '',
+    status,
+    now,
+    answeredAt,
+  );
+  return getVoiceCall(db, input.id)!;
+}
+
+export function getVoiceCall(db: Db, id: string): VoiceCall | null {
+  const r = db.prepare('SELECT * FROM voice_calls WHERE id = ?').get(id) as VoiceCallRow | undefined;
+  return r ? toVoiceCall(r) : null;
+}
+
+export function markVoiceCallAnswered(db: Db, id: string, now = Date.now()): boolean {
+  const res = db
+    .prepare(`UPDATE voice_calls SET status = 'active', answered_at = COALESCE(answered_at, ?) WHERE id = ? AND status IN ('ringing', 'active')`)
+    .run(now, id);
+  return res.changes === 1;
+}
+
+export function finishVoiceCall(
+  db: Db,
+  id: string,
+  status: 'ended' | 'declined' | 'missed',
+  transcript?: string,
+  now = Date.now(),
+): boolean {
+  const res =
+    transcript !== undefined
+      ? db.prepare(`UPDATE voice_calls SET status = ?, transcript = ?, ended_at = ? WHERE id = ?`).run(status, transcript.slice(0, 32_000), now, id)
+      : db.prepare(`UPDATE voice_calls SET status = ?, ended_at = ? WHERE id = ?`).run(status, now, id);
+  return res.changes === 1;
+}
+
+export function listVoiceCallsForUserApp(db: Db, userId: number, appSlug: string, limit = 10): VoiceCall[] {
+  const rows = db
+    .prepare('SELECT * FROM voice_calls WHERE user_id = ? AND app_slug = ? ORDER BY created_at DESC LIMIT ?')
+    .all(userId, appSlug, limit) as unknown as VoiceCallRow[];
+  return rows.map(toVoiceCall);
+}
+
+export function retryRequestById(db: Db, id: number, now = Date.now()): boolean {
+  const res = db
+    .prepare(
+      `UPDATE requests SET status = 'approved', reason = NULL, decided_at = ?, started_at = NULL, finished_at = NULL
+       WHERE id = ? AND status IN ('failed', 'discarded', 'pending')`,
+    )
+    .run(now, id);
+  return res.changes === 1;
+}
+
+export function discardRequestById(db: Db, id: number, reason: string, now = Date.now()): boolean {
+  const res = db
+    .prepare(`UPDATE requests SET status = 'discarded', reason = ?, finished_at = ? WHERE id = ? AND status IN ('pending', 'failed', 'review')`)
+    .run(reason, now, id);
+  return res.changes === 1;
 }

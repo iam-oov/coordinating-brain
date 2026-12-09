@@ -153,6 +153,35 @@ CREATE TABLE usage_runs (
 CREATE INDEX usage_runs_created ON usage_runs(created_at);
 `;
 
+const VOICE_CALLS_AND_PUSH = `
+CREATE TABLE device_push_tokens (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  app_slug   TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
+  platform   TEXT NOT NULL DEFAULT 'android',
+  token      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(user_id, app_slug, token)
+);
+CREATE INDEX device_push_tokens_user_app ON device_push_tokens(user_id, app_slug);
+
+CREATE TABLE voice_calls (
+  id            TEXT PRIMARY KEY,
+  app_slug      TEXT NOT NULL REFERENCES apps(slug) ON DELETE CASCADE,
+  user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_id    INTEGER REFERENCES requests(id) ON DELETE SET NULL,
+  direction     TEXT NOT NULL,
+  trigger_event TEXT NOT NULL DEFAULT 'user_call',
+  reason        TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'ringing',
+  transcript    TEXT NOT NULL DEFAULT '',
+  created_at    INTEGER NOT NULL,
+  answered_at   INTEGER,
+  ended_at      INTEGER
+);
+CREATE INDEX voice_calls_user_app ON voice_calls(user_id, app_slug, created_at DESC);
+`;
+
 interface Migration {
   sql: string;
   rebuildsTables: boolean;
@@ -164,6 +193,7 @@ const MIGRATIONS: Migration[] = [
   { sql: FORCED_REQUESTS, rebuildsTables: false },
   { sql: FAVORITE_APPS, rebuildsTables: false },
   { sql: SETTINGS_USAGE_AND_APP_DIR, rebuildsTables: false },
+  { sql: VOICE_CALLS_AND_PUSH, rebuildsTables: false },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

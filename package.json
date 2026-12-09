@@ -16,10 +16,12 @@
   "license": "MIT",
   "dependencies": {
     "fastify": "^5.12.8",
-    "jose": "6.2.15"
+    "jose": "6.2.15",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.0.2"
   }
 }
