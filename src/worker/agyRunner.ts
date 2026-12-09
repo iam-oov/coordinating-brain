@@ -4,6 +4,11 @@ import type { AgentRunner, ImplementInput, ImplementOutput } from './runner.ts';
 import { systemPrompt, userPrompt } from './runner.ts';
 
 const REFUSAL = 'RECHAZO:';
+const EFFORT_SUFFIX = /-(none|low|medium|high|xhigh|max)$/;
+
+function effortArgs(model: string, effort: string): string[] {
+  return EFFORT_SUFFIX.test(model) ? [] : ['--effort', effort];
+}
 
 const SPANISH_REWRITE_PROMPT = [
   'You rewrite one short message for the end user of a mobile app so that it is in Spanish (Mexico).',
@@ -42,10 +47,26 @@ export class AgyCliRunner implements AgentRunner {
       '--disable-slash-commands',
       '--model',
       this.config.model,
-      '--effort',
-      this.config.effort,
+      ...effortArgs(this.config.model, this.config.effort),
       '--print-timeout',
       '25m',
+    ];
+  }
+
+  toSpanishArgs(text: string): string[] {
+    const prompt = [SPANISH_REWRITE_PROMPT, '', `<resumen>\n${text}\n</resumen>`].join('\n');
+    return [
+      '-p',
+      prompt,
+      '--output-format',
+      'json',
+      '--sandbox',
+      '--disable-slash-commands',
+      '--model',
+      this.config.model,
+      ...effortArgs(this.config.model, 'low'),
+      '--print-timeout',
+      '5m',
     ];
   }
 
@@ -62,23 +83,7 @@ export class AgyCliRunner implements AgentRunner {
   }
 
   async toSpanish(text: string, cwd: string): Promise<string> {
-    const prompt = [SPANISH_REWRITE_PROMPT, '', `<resumen>\n${text}\n</resumen>`].join('\n');
-    const out = await this.agy(cwd, [
-      '-p',
-      prompt,
-      '--output-format',
-      'json',
-      '--mode',
-      'plan',
-      '--sandbox',
-      '--disable-slash-commands',
-      '--model',
-      this.config.model,
-      '--effort',
-      'low',
-      '--print-timeout',
-      '5m',
-    ]);
+    const out = await this.agy(cwd, this.toSpanishArgs(text));
     return out.text.slice(0, 1000);
   }
 

@@ -239,12 +239,21 @@ test('AgyCliRunner and DynamicAgentRunner switch live between claude and agy and
     finishedAt: null,
   };
 
-  // Verify AgyCliRunner args contain sandbox + accept-edits + model + effort
+  // Verify AgyCliRunner omits --effort when model already has an effort suffix (e.g. gemini-4-neon-high)
   const agyRunner = new AgyCliRunner(customConfig.agy);
   const agyArgs = agyRunner.args({ cwd: dir, app, request: dummyReq, attempt: 1 });
   assert.ok(agyArgs.includes('--sandbox'));
   assert.ok(agyArgs.includes('accept-edits'));
   assert.ok(agyArgs.includes('--disable-slash-commands'));
+  assert.equal(agyArgs.includes('--effort'), false);
+  assert.equal(agyRunner.toSpanishArgs('Done').includes('--effort'), false);
+
+  // Verify AgyCliRunner passes --effort when model has no effort suffix
+  const unsuffixedRunner = new AgyCliRunner({ ...customConfig.agy, model: 'gemini-pro-orchestrator', effort: 'high' });
+  const unsuffixedArgs = unsuffixedRunner.args({ cwd: dir, app, request: dummyReq, attempt: 1 });
+  assert.equal(unsuffixedArgs[unsuffixedArgs.indexOf('--effort') + 1], 'high');
+  const unsuffixedEsArgs = unsuffixedRunner.toSpanishArgs('Done');
+  assert.equal(unsuffixedEsArgs[unsuffixedEsArgs.indexOf('--effort') + 1], 'low');
 
   const dynamic = new DynamicAgentRunner(db, customConfig, '', []);
 
