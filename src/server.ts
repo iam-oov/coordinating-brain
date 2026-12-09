@@ -4,7 +4,7 @@ import path from 'node:path';
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import type { Config } from './config.ts';
+import type { AgentKind, AgyConfig, Config } from './config.ts';
 import { isAdminEmail } from './config.ts';
 import type { Db } from './db.ts';
 import {
@@ -36,8 +36,11 @@ import {
   decideReview,
   forceRequest,
   getApp,
+  getAppSettingsOverride,
+  getBrainSettings,
   getBuild,
   getRequest,
+  getUsageSummary,
   getUser,
   grantApps,
   latestBuildFor,
@@ -48,7 +51,10 @@ import {
   awaitsBranchCarry,
   isUserBranch,
   queueBranchSync,
+  resolveAppSettings,
   retryBranchCarry,
+  saveAppSettingsOverride,
+  saveBrainSettings,
   upsertGoogleUser,
   userBranch,
   userCanUseApp,
@@ -75,7 +81,9 @@ import {
   timeTag,
 } from './web/html.ts';
 import { BRAND_MARK, appDetailPage, footer, landingPage, privacyPage, signInButton } from './web/landing.ts';
-import { MAX_LENGTH, MIN_LENGTH } from './worker/moderation.ts';
+import { MAX_LENGTH, MIN_LENGTH, moderate } from './worker/moderation.ts';
+import { createAnthropicSafetyClassifier } from './worker/safetyClassifier.ts';
+import type { SafetyClassifier } from './worker/safetyClassifier.ts';
 
 const FONTS_DIR = path.join(import.meta.dirname, '..', 'public', 'fonts');
 const SESSION_COOKIE = 'cb_session';
@@ -111,7 +119,7 @@ export interface ServerDeps {
   config: Config;
   db: Db;
   google?: GoogleAuth;
-  /** Called after the admin approves something, so the worker starts now. */
+  safetyClassifier?: SafetyClassifier;
   wakeWorker?: () => void;
 }
 
@@ -165,8 +173,40 @@ function appJson(db: Db, a: App, uid: number) {
 
 // -------------------------------------------------------------- server
 
-export function buildServer({ config, db, google, wakeWorker }: ServerDeps): FastifyInstance {
+export function buildServer({ config, db, google, safetyClassifier, wakeWorker }: ServerDeps): FastifyInstance {
+  const classifier = safetyClassifier ?? createAnthropicSafetyClassifier('', config.classifierModel);
   const app = Fastify({ trustProxy: config.trustProxy, logger: false, bodyLimit: 64 * 1024 });
+
+  async function submitUserRequest(uid: number, slug: string, text: string) {
+    const pre = moderate(text);
+    if (pre.reject) return { ok: false as const, error: pre.reject };
+    const effective = resolveAppSettings(db, config, slug);
+    if (!effective.autoApprove) {
+      return createRequest(db, uid, slug, text);
+    }
+    const targetApp = getApp(db, slug);
+    const verdict = await classifier.classify({
+      appName: targetApp?.name ?? slug,
+      text: text.trim(),
+      flags: pre.flags,
+    });
+    if (verdict.verdict === 'block') {
+      return createRequest(db, uid, slug, text, Date.now(), {
+        status: 'rejected',
+        reason: verdict.reason || 'Rechazada automáticamente por el filtro de seguridad.',
+        extraFlags: ['bloqueada por filtro de seguridad'],
+      });
+    }
+    if (verdict.verdict === 'review') {
+      return createRequest(db, uid, slug, text, Date.now(), {
+        status: 'pending',
+        extraFlags: verdict.reason ? [verdict.reason] : ['requiere revisión manual'],
+      });
+    }
+    const created = createRequest(db, uid, slug, text, Date.now(), { status: 'approved' });
+    if (created.ok) wakeWorker?.();
+    return created;
+  }
 
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
     done(null, Object.fromEntries(new URLSearchParams(body as string)));
@@ -315,7 +355,7 @@ export function buildServer({ config, db, google, wakeWorker }: ServerDeps): Fas
     if (uid === null) return reply;
     if (!allowedApp(uid, req.params.slug, reply)) return reply;
     const text = String((req.body as { text?: unknown } | undefined)?.text ?? '');
-    const res = createRequest(db, uid, req.params.slug, text);
+    const res = await submitUserRequest(uid, req.params.slug, text);
     if (!res.ok) return reply.code(400).send({ error: res.error });
     return reply.code(201).send({ request: requestJson(db, res.request) });
   });
@@ -628,7 +668,7 @@ export function buildServer({ config, db, google, wakeWorker }: ServerDeps): Fas
     const uid = portalUser(req);
     if (uid === null || !userCanUseApp(db, uid, slug)) return reply.redirect('/apks', 303);
     const text = String((req.body as { text?: unknown } | undefined)?.text ?? '');
-    const res = createRequest(db, uid, slug, text);
+    const res = await submitUserRequest(uid, slug, text);
     if (!res.ok) {
       reply.code(400).type('text/html; charset=utf-8');
       return renderPortal(req, uid, { draft: { slug, text, error: res.error } });
@@ -723,6 +763,8 @@ export function buildServer({ config, db, google, wakeWorker }: ServerDeps): Fas
     const histTotal = countRequests(db, histWhere);
     const history = listRequests(db, { ...histWhere, limit: shown });
     const historyOpen = req.query.hist !== undefined || req.query.shown !== undefined;
+    const settings = getBrainSettings(db, config);
+    const usage = getUsageSummary(db, config);
     return page(
       'Admin · Cerebro',
       html`
@@ -755,6 +797,7 @@ export function buildServer({ config, db, google, wakeWorker }: ServerDeps): Fas
               <p class="hint">This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>
               <ul class="list">${queue.map((r) => adminHistoryItem(r, true))}</ul></section>`
           : ''}
+        ${adminConfigCard(settings, usage, apps)}
         ${(current ? [current] : apps).map((a) => adminBuildsCard(a, !!current))}
         <details class="card fold" ${historyOpen ? 'open' : ''} id="history">
           <summary><h2>History (${countRequests(db, { appSlug, statuses: HISTORY_FILTERS[0].statuses })})</h2>${ICONS.more}</summary>
@@ -980,6 +1023,161 @@ export function buildServer({ config, db, google, wakeWorker }: ServerDeps): Fas
         : html`<p class="muted">No builds yet.</p>`}
     </details>`;
   }
+
+  function adminConfigCard(
+    settings: ReturnType<typeof getBrainSettings>,
+    usage: ReturnType<typeof getUsageSummary>,
+    apps: App[],
+  ) {
+    const pct =
+      usage.monthlyBudgetUsd > 0 ? Math.min(100, Math.round((usage.monthCostUsd / usage.monthlyBudgetUsd) * 100)) : 0;
+    const claudeModels = ['claude-opus-5-5', 'claude-sonnet-5-5'];
+    const agyModels = [
+      'gemini-4-neon-high',
+      'gemini-4-neon-medium',
+      'gemini-4-carbon-high',
+      'claude-opus-5-5-high',
+      'claude-sonnet-5-5-high',
+    ];
+    const efforts: AgyConfig['effort'][] = ['low', 'medium', 'high', 'xhigh'];
+    return html`
+      <details class="card fold" id="config">
+        <summary>
+          <h2>
+            Config &amp; Usage
+            <span class="status">${settings.agent === 'agy' ? `agy · ${settings.agyModel}` : `claude · ${settings.claudeModel}`}</span>
+            <span class="status">${settings.autoApprove ? 'Auto-approve ON' : 'Manual approval'}</span>
+            <span class="status">$${usage.monthCostUsd.toFixed(2)} / $${usage.monthlyBudgetUsd.toFixed(0)}</span>
+          </h2>
+          ${ICONS.more}
+        </summary>
+        <div style="margin-top:12px">
+          <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+            <strong>This month: $${usage.monthCostUsd.toFixed(2)} spent (${usage.monthRuns} runs)</strong>
+            <span class="muted">Remaining: $${usage.remainingBudgetUsd.toFixed(2)} of $${usage.monthlyBudgetUsd.toFixed(2)} (${pct}%) · All-time: $${usage.totalCostUsd.toFixed(2)} (${usage.totalRuns} runs)</span>
+          </div>
+          <div style="height:8px;border-radius:999px;background:var(--line);overflow:hidden;margin-bottom:12px">
+            <div style="height:100%;width:${pct}%;background:var(--accent)"></div>
+          </div>
+          ${usage.byAgent.length || usage.byApp.length
+            ? html`<p class="muted" style="margin-bottom:14px">
+                ${usage.byAgent.map((x) => `${x.key}: ${x.runs} runs ($${x.costUsd.toFixed(2)})`).join(' · ')}
+                ${usage.byAgent.length && usage.byApp.length ? ' | ' : ''}
+                ${usage.byApp.map((x) => `${x.key}: ${x.runs} runs ($${x.costUsd.toFixed(2)})`).join(' · ')}
+              </p>`
+            : ''}
+          <form method="post" action="/admin/config" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));align-items:end">
+            <label>
+              <span class="muted">Coding agent</span>
+              <select name="agent">
+                <option value="claude" ${settings.agent === 'claude' ? 'selected' : ''}>Claude Code (claude)</option>
+                <option value="agy" ${settings.agent === 'agy' ? 'selected' : ''}>Antigravity CLI (agy)</option>
+              </select>
+            </label>
+            <label>
+              <span class="muted">Approval mode</span>
+              <select name="autoApprove">
+                <option value="1" ${settings.autoApprove ? 'selected' : ''}>Auto-approve (2-layer safety gate)</option>
+                <option value="0" ${!settings.autoApprove ? 'selected' : ''}>Manual admin approval</option>
+              </select>
+            </label>
+            <label>
+              <span class="muted">Claude model</span>
+              <input name="claudeModel" list="claude-models" value="${settings.claudeModel}">
+              <datalist id="claude-models">${claudeModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+            </label>
+            <label>
+              <span class="muted">Claude max USD / run</span>
+              <input name="claudeMaxBudgetUsd" type="number" step="0.5" min="0.5" value="${settings.claudeMaxBudgetUsd}">
+            </label>
+            <label>
+              <span class="muted">Agy model</span>
+              <input name="agyModel" list="agy-models" value="${settings.agyModel}">
+              <datalist id="agy-models">${agyModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+            </label>
+            <label>
+              <span class="muted">Agy effort</span>
+              <select name="agyEffort">
+                ${efforts.map((e) => html`<option value="${e}" ${settings.agyEffort === e ? 'selected' : ''}>${e}</option>`)}
+              </select>
+            </label>
+            <label>
+              <span class="muted">Monthly budget (USD)</span>
+              <input name="monthlyBudgetUsd" type="number" step="5" min="0" value="${settings.monthlyBudgetUsd}">
+            </label>
+            <div><button type="submit">Save global config</button></div>
+          </form>
+          ${apps.length
+            ? html`<hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+                <h3 style="margin:0 0 8px">Per-app overrides</h3>
+                <div style="display:grid;gap:10px">
+                  ${apps.map((a) => {
+                    const ov = getAppSettingsOverride(db, a.slug);
+                    const eff = resolveAppSettings(db, config, a.slug);
+                    return html`<form method="post" action="/admin/apps/${encodeURIComponent(a.slug)}/config" class="row" style="flex-wrap:wrap;gap:8px;align-items:end">
+                      <strong style="min-width:110px">${a.name}</strong>
+                      <label><span class="muted">Agent</span>
+                        <select name="agent">
+                          <option value="" ${!ov.agent ? 'selected' : ''}>Inherit (${settings.agent})</option>
+                          <option value="claude" ${ov.agent === 'claude' ? 'selected' : ''}>claude</option>
+                          <option value="agy" ${ov.agent === 'agy' ? 'selected' : ''}>agy</option>
+                        </select>
+                      </label>
+                      <label><span class="muted">Model override</span>
+                        <input name="model" placeholder="${eff.agent === 'agy' ? eff.agyModel : eff.claudeModel}" value="${ov.model ?? ''}">
+                      </label>
+                      <label><span class="muted">Auto-approve</span>
+                        <select name="autoApprove">
+                          <option value="" ${ov.autoApprove === undefined ? 'selected' : ''}>Inherit (${settings.autoApprove ? 'ON' : 'OFF'})</option>
+                          <option value="1" ${ov.autoApprove === true ? 'selected' : ''}>ON</option>
+                          <option value="0" ${ov.autoApprove === false ? 'selected' : ''}>OFF</option>
+                        </select>
+                      </label>
+                      <button type="submit" class="secondary">Save</button>
+                    </form>`;
+                  })}
+                </div>`
+            : ''}
+        </div>
+      </details>
+    `;
+  }
+
+  app.post('/admin/config', async (req, reply) => {
+    if (!isAdmin(req)) return reply.code(403).send('Forbidden');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const agent: AgentKind | undefined = body.agent === 'agy' ? 'agy' : body.agent === 'claude' ? 'claude' : undefined;
+    const effortRaw = String(body.agyEffort ?? '');
+    const agyEffort: AgyConfig['effort'] | undefined =
+      effortRaw === 'none' ||
+      effortRaw === 'low' ||
+      effortRaw === 'medium' ||
+      effortRaw === 'high' ||
+      effortRaw === 'xhigh' ||
+      effortRaw === 'max'
+        ? effortRaw
+        : undefined;
+    saveBrainSettings(db, {
+      agent,
+      claudeModel: typeof body.claudeModel === 'string' ? body.claudeModel : undefined,
+      claudeMaxBudgetUsd: body.claudeMaxBudgetUsd !== undefined ? Number(body.claudeMaxBudgetUsd) : undefined,
+      agyModel: typeof body.agyModel === 'string' ? body.agyModel : undefined,
+      agyEffort,
+      autoApprove: body.autoApprove === '1' ? true : body.autoApprove === '0' ? false : undefined,
+      monthlyBudgetUsd: body.monthlyBudgetUsd !== undefined ? Number(body.monthlyBudgetUsd) : undefined,
+    });
+    return reply.redirect('/admin#config', 303);
+  });
+
+  app.post<{ Params: { slug: string } }>('/admin/apps/:slug/config', async (req, reply) => {
+    if (!isAdmin(req)) return reply.code(403).send('Forbidden');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const agent = body.agent === 'agy' ? 'agy' : body.agent === 'claude' ? 'claude' : null;
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
+    const autoApprove = body.autoApprove === '1' ? true : body.autoApprove === '0' ? false : null;
+    saveAppSettingsOverride(db, req.params.slug, { agent, model, autoApprove });
+    return reply.redirect('/admin#config', 303);
+  });
 
   app.post<{ Params: { id: string } }>('/admin/requests/:id/approve', async (req, reply) => {
     if (!isAdmin(req)) return reply.code(403).send('Forbidden');

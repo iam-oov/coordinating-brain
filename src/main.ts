@@ -4,7 +4,9 @@ import { createGoogleCodeExchange, createGoogleVerifier } from './google.ts';
 import type { GoogleAuth } from './google.ts';
 import { buildServer } from './server.ts';
 import { requeueStuck } from './store.ts';
-import { ClaudeCliRunner, brainSecretPaths } from './worker/runner.ts';
+import { DynamicAgentRunner } from './worker/dynamicRunner.ts';
+import { brainSecretPaths } from './worker/runner.ts';
+import { createAnthropicSafetyClassifier } from './worker/safetyClassifier.ts';
 import { DirectSandbox, SystemdSandbox } from './worker/sandbox.ts';
 import type { WorkerHandle } from './worker/worker.ts';
 import { startWorker } from './worker/worker.ts';
@@ -28,20 +30,24 @@ if (webClientId && webClientSecret) {
 }
 if (config.adminEmails.length === 0) console.warn('ADMIN_EMAILS is empty: nobody can open /admin.');
 
+const apiKey = process.env.ANTHROPIC_API_KEY ?? '';
 let worker: WorkerHandle | null = null;
 if (config.workerEnabled && !config.sandbox) {
   console.warn('SANDBOX is not set (systemd or none): the worker stays off.');
 } else if (config.workerEnabled) {
-  const apiKey = process.env.ANTHROPIC_API_KEY ?? '';
   if (config.claude.bare && !apiKey) console.warn('ANTHROPIC_API_KEY is missing: Claude Code runs will fail in --bare mode.');
   const secrets = brainSecretPaths(config, process.env.HOME ?? '/nonexistent', process.cwd());
   const sharedCaches = process.env.PUB_CACHE ? [process.env.PUB_CACHE] : [];
   const sandbox = config.sandbox === 'systemd' ? new SystemdSandbox(config.sandboxDir, 'systemctl', sharedCaches) : new DirectSandbox();
   if (config.sandbox === 'none') console.warn('SANDBOX=none: the AI-written tests run without isolation.');
-  worker = startWorker({ db, config, sandbox, runner: new ClaudeCliRunner(config.claude, apiKey, secrets) }, config.workerPollMs);
+  worker = startWorker(
+    { db, config, sandbox, runner: new DynamicAgentRunner(db, config, apiKey, secrets) },
+    config.workerPollMs,
+  );
 }
 
-const server = buildServer({ config, db, google, wakeWorker: () => worker?.wake() });
+const safetyClassifier = createAnthropicSafetyClassifier(apiKey, config.classifierModel);
+const server = buildServer({ config, db, google, safetyClassifier, wakeWorker: () => worker?.wake() });
 await server.listen({ port: config.port, host: config.host });
 console.log(`coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'})`);
 

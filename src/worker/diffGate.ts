@@ -6,13 +6,12 @@ import { git } from './exec.ts';
  * and no new line that touches keys, secrets or process/env access.
  */
 
-/** Never writable by the AI, whatever the app config says. */
 export const ALWAYS_FORBIDDEN: RegExp[] = [
-  /^android\//,
-  /^ios\//,
+  /(^|\/)android\//,
+  /(^|\/)ios\//,
   /^\.github\//,
   /^\.claude\//,
-  /^pubspec\.(yaml|lock)$/,
+  /(^|\/)pubspec\.(yaml|lock)$/,
   /(^|\/)(CLAUDE|AGENTS)\.md$/,
   /(^|\/)secrets/i,
   /(^|\/)\.env/,
@@ -43,9 +42,11 @@ export interface GateRules {
   maxLines?: number;
 }
 
-export function gateRules(app: { allowedPaths: string[]; protectedPaths: string[] }, forced: boolean): GateRules {
+export function gateRules(app: { allowedPaths: string[]; protectedPaths: string[]; appDir?: string }, forced: boolean): GateRules {
+  const prefix = app.appDir ? `${app.appDir.replace(/^\/+|\/+$/g, '')}/` : '';
+  const extraFiles = FORCED_EXTRA_FILES.map((file) => `${prefix}${file}`);
   return forced
-    ? { allowedPaths: app.allowedPaths, extraFiles: FORCED_EXTRA_FILES }
+    ? { allowedPaths: app.allowedPaths, extraFiles }
     : { allowedPaths: app.allowedPaths, protectedPaths: app.protectedPaths };
 }
 

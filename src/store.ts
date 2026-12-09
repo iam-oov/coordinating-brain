@@ -1,3 +1,4 @@
+import type { AgentKind, AgyConfig, Config } from './config.ts';
 import type { Db } from './db.ts';
 import { tx } from './db.ts';
 import type { User } from './auth.ts';
@@ -9,6 +10,7 @@ export interface App {
   name: string;
   repoUrl: string;
   branch: string;
+  appDir?: string;
   allowedPaths: string[];
   protectedPaths: string[];
   prepareCmd: string;
@@ -75,6 +77,7 @@ type AppRow = {
   name: string;
   repo_url: string;
   branch: string;
+  app_dir: string;
   allowed_paths: string;
   protected_paths: string;
   prepare_cmd: string;
@@ -89,6 +92,7 @@ function toApp(r: AppRow): App {
     name: r.name,
     repoUrl: r.repo_url,
     branch: r.branch,
+    appDir: r.app_dir || '',
     allowedPaths: JSON.parse(r.allowed_paths) as string[],
     protectedPaths: JSON.parse(r.protected_paths) as string[],
     prepareCmd: r.prepare_cmd,
@@ -99,18 +103,20 @@ function toApp(r: AppRow): App {
 }
 
 export function upsertApp(db: Db, app: App, now = Date.now()): void {
+  const appDir = (app.appDir ?? '').replace(/^\/+|\/+$/g, '');
   db.prepare(
-    `INSERT INTO apps (slug, name, repo_url, branch, allowed_paths, protected_paths, prepare_cmd, test_cmd, build_cmd, apk_path, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO apps (slug, name, repo_url, branch, app_dir, allowed_paths, protected_paths, prepare_cmd, test_cmd, build_cmd, apk_path, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(slug) DO UPDATE SET name = excluded.name, repo_url = excluded.repo_url,
-       branch = excluded.branch, allowed_paths = excluded.allowed_paths, protected_paths = excluded.protected_paths,
-       prepare_cmd = excluded.prepare_cmd, test_cmd = excluded.test_cmd,
-       build_cmd = excluded.build_cmd, apk_path = excluded.apk_path`,
+       branch = excluded.branch, app_dir = excluded.app_dir, allowed_paths = excluded.allowed_paths,
+       protected_paths = excluded.protected_paths, prepare_cmd = excluded.prepare_cmd,
+       test_cmd = excluded.test_cmd, build_cmd = excluded.build_cmd, apk_path = excluded.apk_path`,
   ).run(
     app.slug,
     app.name,
     app.repoUrl,
     app.branch,
+    appDir,
     JSON.stringify(app.allowedPaths),
     JSON.stringify(app.protectedPaths),
     app.prepareCmd,
@@ -319,12 +325,19 @@ function toRequest(r: RequestRow): Request {
 
 export type CreateRequestResult = { ok: true; request: Request } | { ok: false; error: string };
 
+export interface InitialRequestDecision {
+  status?: 'pending' | 'approved' | 'rejected';
+  reason?: string | null;
+  extraFlags?: string[];
+}
+
 export function createRequest(
   db: Db,
   uid: number,
   appSlug: string,
   text: string,
   now = Date.now(),
+  decision?: InitialRequestDecision,
 ): CreateRequestResult {
   const m = moderate(text);
   if (m.reject) return { ok: false, error: m.reject };
@@ -334,9 +347,28 @@ export function createRequest(
     )
     .get(uid, appSlug, ...OPEN);
   if (open) return { ok: false, error: 'Ya tienes una solicitud en curso para esta app. Espera a que termine.' };
+  const status = decision?.status ?? 'pending';
+  const flags = [...new Set([...m.flags, ...(decision?.extraFlags ?? [])])];
+  const reason = decision?.reason ?? null;
+  const decidedAt = status === 'pending' ? null : now;
+  const finishedAt = status === 'rejected' ? now : null;
   const res = db
-    .prepare('INSERT INTO requests (app_slug, user_id, text, flags, branch, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(appSlug, uid, text.trim(), m.flags.length ? JSON.stringify(m.flags) : null, userBranch(uid), now);
+    .prepare(
+      `INSERT INTO requests (app_slug, user_id, text, flags, branch, status, reason, created_at, decided_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      appSlug,
+      uid,
+      text.trim(),
+      flags.length ? JSON.stringify(flags) : null,
+      userBranch(uid),
+      status,
+      reason,
+      now,
+      decidedAt,
+      finishedAt,
+    );
   return { ok: true, request: getRequest(db, Number(res.lastInsertRowid))! };
 }
 
@@ -623,4 +655,217 @@ export function maxVersionCode(db: Db, appSlug: string): number {
     v: number | null;
   };
   return r.v ?? 0;
+}
+
+export interface BrainSettings {
+  agent: AgentKind;
+  claudeModel: string;
+  claudeMaxBudgetUsd: number;
+  agyModel: string;
+  agyEffort: AgyConfig['effort'];
+  autoApprove: boolean;
+  monthlyBudgetUsd: number;
+}
+
+export interface AppSettingsOverride {
+  agent?: AgentKind | null;
+  model?: string | null;
+  autoApprove?: boolean | null;
+}
+
+export interface EffectiveAppSettings {
+  agent: AgentKind;
+  claudeModel: string;
+  claudeMaxBudgetUsd: number;
+  agyModel: string;
+  agyEffort: AgyConfig['effort'];
+  autoApprove: boolean;
+}
+
+export interface UsageRunInput {
+  requestId?: number | null;
+  appSlug: string;
+  agent: AgentKind;
+  model: string;
+  costUsd?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  durationMs: number;
+}
+
+export interface UsageBreakdownRow {
+  key: string;
+  runs: number;
+  costUsd: number;
+}
+
+export interface UsageSummary {
+  monthCostUsd: number;
+  monthRuns: number;
+  totalCostUsd: number;
+  totalRuns: number;
+  monthlyBudgetUsd: number;
+  remainingBudgetUsd: number;
+  byAgent: UsageBreakdownRow[];
+  byApp: UsageBreakdownRow[];
+}
+
+function readRawSetting(db: Db, key: string): string | null {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
+  return row ? row.value : null;
+}
+
+function writeRawSetting(db: Db, key: string, value: string, now = Date.now()): void {
+  db.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(key, value, now);
+}
+
+function deleteRawSetting(db: Db, key: string): void {
+  db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+}
+
+export function getBrainSettings(db: Db, config: Config): BrainSettings {
+  const agentRaw = readRawSetting(db, 'agent');
+  const claudeModel = readRawSetting(db, 'claude_model') || config.claude.model;
+  const claudeBudgetRaw = readRawSetting(db, 'claude_max_budget_usd');
+  const agyModel = readRawSetting(db, 'agy_model') || config.agy.model;
+  const agyEffortRaw = readRawSetting(db, 'agy_effort');
+  const autoApproveRaw = readRawSetting(db, 'auto_approve');
+  const monthlyBudgetRaw = readRawSetting(db, 'monthly_budget_usd');
+
+  const agent: AgentKind = agentRaw === 'agy' ? 'agy' : agentRaw === 'claude' ? 'claude' : config.defaultAgent;
+  const agyEffort: AgyConfig['effort'] =
+    agyEffortRaw === 'none' ||
+    agyEffortRaw === 'low' ||
+    agyEffortRaw === 'medium' ||
+    agyEffortRaw === 'high' ||
+    agyEffortRaw === 'xhigh' ||
+    agyEffortRaw === 'max'
+      ? agyEffortRaw
+      : config.agy.effort;
+  const claudeMaxBudgetUsd = claudeBudgetRaw !== null && Number(claudeBudgetRaw) > 0 ? Number(claudeBudgetRaw) : config.claude.maxBudgetUsd;
+  const monthlyBudgetUsd = monthlyBudgetRaw !== null && Number(monthlyBudgetRaw) >= 0 ? Number(monthlyBudgetRaw) : config.monthlyBudgetUsd;
+  const autoApprove = autoApproveRaw === null ? config.autoApprove : autoApproveRaw === '1';
+
+  return {
+    agent,
+    claudeModel,
+    claudeMaxBudgetUsd,
+    agyModel,
+    agyEffort,
+    autoApprove,
+    monthlyBudgetUsd,
+  };
+}
+
+export function saveBrainSettings(db: Db, patch: Partial<BrainSettings>, now = Date.now()): void {
+  tx(db, () => {
+    if (patch.agent !== undefined) writeRawSetting(db, 'agent', patch.agent, now);
+    if (patch.claudeModel !== undefined && patch.claudeModel.trim()) writeRawSetting(db, 'claude_model', patch.claudeModel.trim(), now);
+    if (patch.claudeMaxBudgetUsd !== undefined && Number.isFinite(patch.claudeMaxBudgetUsd) && patch.claudeMaxBudgetUsd > 0) {
+      writeRawSetting(db, 'claude_max_budget_usd', String(patch.claudeMaxBudgetUsd), now);
+    }
+    if (patch.agyModel !== undefined && patch.agyModel.trim()) writeRawSetting(db, 'agy_model', patch.agyModel.trim(), now);
+    if (patch.agyEffort !== undefined) writeRawSetting(db, 'agy_effort', patch.agyEffort, now);
+    if (patch.autoApprove !== undefined) writeRawSetting(db, 'auto_approve', patch.autoApprove ? '1' : '0', now);
+    if (patch.monthlyBudgetUsd !== undefined && Number.isFinite(patch.monthlyBudgetUsd) && patch.monthlyBudgetUsd >= 0) {
+      writeRawSetting(db, 'monthly_budget_usd', String(patch.monthlyBudgetUsd), now);
+    }
+  });
+}
+
+export function getAppSettingsOverride(db: Db, slug: string): AppSettingsOverride {
+  const raw = readRawSetting(db, `app_config:${slug}`);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as AppSettingsOverride;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveAppSettingsOverride(db: Db, slug: string, override: AppSettingsOverride, now = Date.now()): void {
+  const cleaned: AppSettingsOverride = {};
+  if (override.agent === 'claude' || override.agent === 'agy') cleaned.agent = override.agent;
+  if (override.model && override.model.trim()) cleaned.model = override.model.trim();
+  if (typeof override.autoApprove === 'boolean') cleaned.autoApprove = override.autoApprove;
+  if (Object.keys(cleaned).length === 0) {
+    deleteRawSetting(db, `app_config:${slug}`);
+    return;
+  }
+  writeRawSetting(db, `app_config:${slug}`, JSON.stringify(cleaned), now);
+}
+
+export function resolveAppSettings(db: Db, config: Config, slug: string): EffectiveAppSettings {
+  const global = getBrainSettings(db, config);
+  const ov = getAppSettingsOverride(db, slug);
+  const agent = ov.agent ?? global.agent;
+  return {
+    agent,
+    claudeModel: agent === 'claude' && ov.model ? ov.model : global.claudeModel,
+    claudeMaxBudgetUsd: global.claudeMaxBudgetUsd,
+    agyModel: agent === 'agy' && ov.model ? ov.model : global.agyModel,
+    agyEffort: global.agyEffort,
+    autoApprove: ov.autoApprove ?? global.autoApprove,
+  };
+}
+
+export function recordUsageRun(db: Db, input: UsageRunInput, now = Date.now()): void {
+  db.prepare(
+    `INSERT INTO usage_runs (request_id, app_slug, agent, model, cost_usd, input_tokens, output_tokens, duration_ms, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    input.requestId ?? null,
+    input.appSlug,
+    input.agent,
+    input.model,
+    input.costUsd ?? null,
+    input.inputTokens ?? null,
+    input.outputTokens ?? null,
+    Math.max(0, Math.round(input.durationMs)),
+    now,
+  );
+}
+
+export function getUsageSummary(db: Db, config: Config, now = Date.now()): UsageSummary {
+  const settings = getBrainSettings(db, config);
+  const nowDate = new Date(now);
+  const monthStart = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
+
+  const month = db
+    .prepare('SELECT COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_runs WHERE created_at >= ?')
+    .get(monthStart) as { runs: number; cost: number };
+  const total = db
+    .prepare('SELECT COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_runs')
+    .get() as { runs: number; cost: number };
+  const byAgent = db
+    .prepare(
+      `SELECT agent AS key, COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS costUsd
+       FROM usage_runs WHERE created_at >= ? GROUP BY agent ORDER BY runs DESC`,
+    )
+    .all(monthStart) as unknown as UsageBreakdownRow[];
+  const byApp = db
+    .prepare(
+      `SELECT app_slug AS key, COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS costUsd
+       FROM usage_runs WHERE created_at >= ? GROUP BY app_slug ORDER BY runs DESC`,
+    )
+    .all(monthStart) as unknown as UsageBreakdownRow[];
+
+  const monthCostUsd = Number(month.cost ?? 0);
+  const totalCostUsd = Number(total.cost ?? 0);
+  const remainingBudgetUsd = Math.max(0, settings.monthlyBudgetUsd - monthCostUsd);
+
+  return {
+    monthCostUsd,
+    monthRuns: month.runs ?? 0,
+    totalCostUsd,
+    totalRuns: total.runs ?? 0,
+    monthlyBudgetUsd: settings.monthlyBudgetUsd,
+    remainingBudgetUsd,
+    byAgent,
+    byApp,
+  };
 }

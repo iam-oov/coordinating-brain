@@ -129,6 +129,30 @@ const FAVORITE_APPS = `
 ALTER TABLE user_apps ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
 `;
 
+const SETTINGS_USAGE_AND_APP_DIR = `
+ALTER TABLE apps ADD COLUMN app_dir TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE usage_runs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id    INTEGER REFERENCES requests(id) ON DELETE SET NULL,
+  app_slug      TEXT NOT NULL,
+  agent         TEXT NOT NULL,
+  model         TEXT NOT NULL,
+  cost_usd      REAL,
+  input_tokens  INTEGER,
+  output_tokens INTEGER,
+  duration_ms   INTEGER NOT NULL,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX usage_runs_created ON usage_runs(created_at);
+`;
+
 interface Migration {
   sql: string;
   rebuildsTables: boolean;
@@ -139,6 +163,7 @@ const MIGRATIONS: Migration[] = [
   { sql: GOOGLE_AUTH_AND_BRANCHES, rebuildsTables: true },
   { sql: FORCED_REQUESTS, rebuildsTables: false },
   { sql: FAVORITE_APPS, rebuildsTables: false },
+  { sql: SETTINGS_USAGE_AND_APP_DIR, rebuildsTables: false },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

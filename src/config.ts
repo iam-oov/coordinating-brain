@@ -1,11 +1,18 @@
 import path from 'node:path';
 
+export type AgentKind = 'claude' | 'agy';
+
 export interface ClaudeConfig {
   bin: string;
   model: string;
-  /** --bare: no user hooks, plugins or CLAUDE.md; auth only via ANTHROPIC_API_KEY. */
   bare: boolean;
   maxBudgetUsd: number;
+}
+
+export interface AgyConfig {
+  bin: string;
+  model: string;
+  effort: 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }
 
 export interface Config {
@@ -24,7 +31,12 @@ export interface Config {
   sessionDays: number;
   workerEnabled: boolean;
   workerPollMs: number;
+  defaultAgent: AgentKind;
+  autoApprove: boolean;
+  monthlyBudgetUsd: number;
+  classifierModel: string;
   claude: ClaudeConfig;
+  agy: AgyConfig;
   gitAuthorName: string;
   gitAuthorEmail: string;
 }
@@ -42,6 +54,17 @@ function sandboxMode(value: string | undefined): Config['sandbox'] {
 
 export function isAdminEmail(config: Config, email: string | null | undefined): boolean {
   return !!email && config.adminEmails.includes(email.toLowerCase());
+}
+
+function agentKind(value: string | undefined): AgentKind {
+  return value === 'agy' ? 'agy' : 'claude';
+}
+
+function agyEffort(value: string | undefined): AgyConfig['effort'] {
+  if (value === 'none' || value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
+    return value;
+  }
+  return 'high';
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -62,11 +85,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionDays: 30,
     workerEnabled: env.WORKER_ENABLED !== '0',
     workerPollMs: Number(env.WORKER_POLL_SECONDS ?? 15) * 1000,
+    defaultAgent: agentKind(env.AGENT_KIND),
+    autoApprove: env.AUTO_APPROVE !== '0',
+    monthlyBudgetUsd: Number(env.MONTHLY_BUDGET_USD ?? 50),
+    classifierModel: env.CLASSIFIER_MODEL ?? 'claude-sonnet-5-5',
     claude: {
       bin: env.CLAUDE_BIN ?? 'claude',
       model: env.CLAUDE_MODEL ?? 'claude-opus-5-5',
       bare: env.CLAUDE_BARE !== '0',
       maxBudgetUsd: Number(env.CLAUDE_MAX_BUDGET_USD ?? 3),
+    },
+    agy: {
+      bin: env.AGY_BIN ?? 'agy',
+      model: env.AGY_MODEL ?? 'gemini-4-neon-high',
+      effort: agyEffort(env.AGY_EFFORT),
     },
     gitAuthorName: env.GIT_AUTHOR_NAME ?? 'coordinating-brain[bot]',
     gitAuthorEmail: env.GIT_AUTHOR_EMAIL ?? 'coordinating-brain@users.noreply.github.com',

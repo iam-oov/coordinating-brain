@@ -138,7 +138,7 @@ async function implementOn(job: Job, branch: string): Promise<{ summary: string;
     const check = await verify(job);
     if (!check.ok) throw new Stop('failed', `${branch} con la base de ${app.branch} no pasó la verificación.`);
   } else if (req.kind === 'revert') {
-    summary = await prepareRevert(dir, req, log);
+    summary = await prepareRevert(dir, app, req, log);
     await bumpVersion(deps.db, app, dir, log);
     const check = await verify(job);
     if (!check.ok) throw new Stop('failed', 'El código revertido no pasó la verificación.');
@@ -176,6 +176,18 @@ async function applyReviewedPatch({ req, dir, log }: Job): Promise<void> {
 }
 
 /** Brings the change already on main to the admin's own branch. Problems here never undo main. */
+function pubspecRel(app: Pick<App, 'appDir'>): string {
+  return app.appDir ? path.posix.join(app.appDir, 'pubspec.yaml') : 'pubspec.yaml';
+}
+
+function pubspecLockRel(app: Pick<App, 'appDir'>): string {
+  return app.appDir ? path.posix.join(app.appDir, 'pubspec.lock') : 'pubspec.lock';
+}
+
+function appWorkDir(dir: string, app: Pick<App, 'appDir'>): string {
+  return app.appDir ? path.join(dir, app.appDir) : dir;
+}
+
 async function carryToBranch(job: Job, branch: string, mainSha: string): Promise<void> {
   const { deps, app, dir, log } = job;
   try {
@@ -191,10 +203,11 @@ async function carryToBranch(job: Job, branch: string, mainSha: string): Promise
     const pick = await run('git', ['cherry-pick', '--no-commit', mainSha], { cwd: dir });
     if (pick.code !== 0) {
       const conflicted = await conflictedFiles(dir);
-      if (conflicted.length === 0 || !conflicted.every((f) => f === 'pubspec.yaml')) {
+      const pubspec = pubspecRel(app);
+      if (conflicted.length === 0 || !conflicted.every((f) => f === pubspec)) {
         throw new Error(`conflicto en ${conflicted.join(', ') || 'el repo'}`);
       }
-      await keepOurPubspec(dir);
+      await keepOurPubspec(dir, app);
     }
     await git(dir, 'add', '-A');
     const nothingStaged = (await run('git', ['diff', '--cached', '--quiet'], { cwd: dir })).code === 0;
@@ -226,7 +239,7 @@ async function resumeTarget(job: Job, branch: string, sha: string): Promise<void
   await git(dir, 'checkout', '-q', '--detach', sha);
   const check = await verify(job);
   if (!check.ok) throw new Stop('failed', `El commit ${sha.slice(0, 7)} de ${branch} no compiló al republicar.`);
-  publish(job, branch, readVersionCode(dir) || maxVersionCode(deps.db, app.slug) + 1, sha);
+  publish(job, branch, readVersionCode(dir, app) || maxVersionCode(deps.db, app.slug) + 1, sha);
 }
 
 async function fetchBranch(dir: string, branch: string): Promise<boolean> {
@@ -263,7 +276,7 @@ async function checkoutTarget(job: Job, branch: string): Promise<boolean> {
  */
 export async function syncCore({ app, dir, log }: Pick<Job, 'app' | 'dir' | 'log'>): Promise<boolean> {
   const main = `origin/${app.branch}`;
-  const version = readVersionLine(dir);
+  const version = readVersionLine(dir, app);
   const excludes = app.allowedPaths.map((p) => `:(exclude)${p}`);
   await git(dir, 'restore', `--source=${main}`, '--staged', '--worktree', '--', '.', ...excludes);
   for (const p of app.protectedPaths) {
@@ -271,7 +284,7 @@ export async function syncCore({ app, dir, log }: Pick<Job, 'app' | 'dir' | 'log
       await git(dir, 'restore', `--source=${main}`, '--staged', '--worktree', '--', p);
     }
   }
-  if (version) writeVersionLine(dir, version);
+  if (version) writeVersionLine(dir, app, version);
   await git(dir, 'add', '-A');
   if ((await run('git', ['diff', '--cached', '--quiet'], { cwd: dir })).code === 0) return false;
   const short = await git(dir, 'rev-parse', '--short=7', main);
@@ -298,26 +311,27 @@ async function conflictedFiles(dir: string): Promise<string[]> {
   return (await git(dir, 'diff', '--name-only', '--diff-filter=U')).split('\n').filter(Boolean);
 }
 
-/** Every build bumps pubspec.yaml's version, so that conflict is expected: keep ours. */
-async function keepOurPubspec(dir: string): Promise<void> {
-  await git(dir, 'checkout', '--ours', '--', 'pubspec.yaml');
-  await git(dir, 'add', 'pubspec.yaml');
+async function keepOurPubspec(dir: string, app: Pick<App, 'appDir'>): Promise<void> {
+  const pubspec = pubspecRel(app);
+  await git(dir, 'checkout', '--ours', '--', pubspec);
+  await git(dir, 'add', pubspec);
 }
 
 async function implementWithRetries(job: Job, mode: 'review' | 'publish'): Promise<string> {
   const { deps, app, req, dir, log } = job;
+  const pubspec = pubspecRel(app);
   let feedback: string | undefined;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    if (mode === 'publish' && fs.existsSync(path.join(dir, 'pubspec.yaml'))) {
-      await git(dir, 'checkout', 'HEAD', '--', 'pubspec.yaml');
+    if (mode === 'publish' && fs.existsSync(path.join(dir, pubspec))) {
+      await git(dir, 'checkout', 'HEAD', '--', pubspec);
     }
 
-    log(`Intento ${attempt}/${MAX_ATTEMPTS}: Claude implementa la solicitud`);
+    log(`Intento ${attempt}/${MAX_ATTEMPTS}: IA implementa la solicitud`);
     const out = await deps.runner.implement({ cwd: dir, app, request: req, attempt, feedback });
     if (out.costUsd !== undefined) log(`Costo del intento: $${out.costUsd.toFixed(3)}`);
     if (out.refused) throw new Stop('discarded', `La IA no la implementó: ${out.refused}`);
 
-    await discardLockfileEdits(dir);
+    await discardLockfileEdits(dir, app);
     const gate = await checkDiff(dir, gateRules(app, req.forced));
     log(`Diff: ${gate.files.length} archivos, +${gate.added}/-${gate.removed}`);
     if (gate.files.length === 0) {
@@ -372,25 +386,27 @@ export function withoutInfoLines(output: string): string {
   return dropped ? `${kept.join('\n')}\n(${dropped} avisos "info" omitidos)` : output;
 }
 
-async function discardLockfileEdits(dir: string): Promise<void> {
-  if (!fs.existsSync(path.join(dir, 'pubspec.lock'))) return;
-  await run('git', ['checkout', 'HEAD', '--', 'pubspec.lock'], { cwd: dir });
+async function discardLockfileEdits(dir: string, app: Pick<App, 'appDir'>): Promise<void> {
+  const lockfile = pubspecLockRel(app);
+  if (!fs.existsSync(path.join(dir, lockfile))) return;
+  await run('git', ['checkout', 'HEAD', '--', lockfile], { cwd: dir });
 }
 
-async function prepareRevert(dir: string, req: Request, log: (l: string) => void): Promise<string> {
+async function prepareRevert(dir: string, app: Pick<App, 'appDir'>, req: Request, log: (l: string) => void): Promise<string> {
   if (!req.revertSha) throw new Stop('failed', 'Falta el commit a revertir.');
   log(`Revirtiendo ${req.revertSha.slice(0, 7)}`);
   const r = await run('git', ['revert', '--no-commit', req.revertSha], { cwd: dir });
   if (r.code !== 0) {
     const conflicted = await conflictedFiles(dir);
-    if (conflicted.length > 0 && conflicted.every((f) => f === 'pubspec.yaml')) await keepOurPubspec(dir);
+    const pubspec = pubspecRel(app);
+    if (conflicted.length > 0 && conflicted.every((f) => f === pubspec)) await keepOurPubspec(dir, app);
     else throw new Stop('failed', `No se pudo revertir: conflicto en ${conflicted.join(', ') || 'el repo'}.`);
   }
   return `Se revirtió el cambio ${req.revertSha.slice(0, 7)}.`;
 }
 
-/** Prepare and build are trusted app config; the tests run the AI's code, so they go to the sandbox. */
 async function verify({ deps, app, dir, log }: Job, build = true): Promise<{ ok: true } | { ok: false; feedback: string }> {
+  const cmdCwd = appWorkDir(dir, app);
   const steps = [
     ['Preparación', app.prepareCmd, false],
     ['Pruebas', app.testCmd, true],
@@ -400,8 +416,8 @@ async function verify({ deps, app, dir, log }: Job, build = true): Promise<{ ok:
     if (!cmd) continue;
     log(`${name}: ${cmd}`);
     const r = sandboxed
-      ? await deps.sandbox.run(dir, cmd, STEP_TIMEOUT_MS)
-      : await runShell(cmd, { cwd: dir, timeoutMs: STEP_TIMEOUT_MS });
+      ? await deps.sandbox.run(cmdCwd, cmd, STEP_TIMEOUT_MS)
+      : await runShell(cmd, { cwd: cmdCwd, timeoutMs: STEP_TIMEOUT_MS });
     if (r.code !== 0) {
       const relevant = withoutInfoLines(r.output);
       log(`${name} fallaron (${r.timedOut ? 'tiempo agotado' : `código ${r.code}`})\n${tail(relevant, 3000)}`);
@@ -414,13 +430,11 @@ async function verify({ deps, app, dir, log }: Job, build = true): Promise<{ ok:
   return { ok: true };
 }
 
-/** Sets pubspec.yaml's build number above every APK of the app, on any branch. */
 async function bumpVersion(db: Db, app: App, dir: string, log: (l: string) => void): Promise<number> {
-  const file = path.join(dir, 'pubspec.yaml');
+  const file = path.join(dir, pubspecRel(app));
   const next = maxVersionCode(db, app.slug) + 1;
   if (!fs.existsSync(file)) return next;
   const text = fs.readFileSync(file, 'utf8');
-  // [ \t]* (not \s*): \s would also swallow the newline and the blank line after it.
   const m = text.match(/^version:[ \t]*([^\s+]+)(?:\+(\d+))?[ \t]*$/m);
   if (!m) return next;
   const code = Math.max(next, Number(m[2] ?? 0) + 1);
@@ -431,19 +445,19 @@ async function bumpVersion(db: Db, app: App, dir: string, log: (l: string) => vo
 
 const VERSION_LINE = /^version:[^\n]*$/m;
 
-function readVersionLine(dir: string): string | null {
-  const file = path.join(dir, 'pubspec.yaml');
+function readVersionLine(dir: string, app: Pick<App, 'appDir'>): string | null {
+  const file = path.join(dir, pubspecRel(app));
   return fs.existsSync(file) ? (fs.readFileSync(file, 'utf8').match(VERSION_LINE)?.[0] ?? null) : null;
 }
 
-function writeVersionLine(dir: string, line: string): void {
-  const file = path.join(dir, 'pubspec.yaml');
+function writeVersionLine(dir: string, app: Pick<App, 'appDir'>, line: string): void {
+  const file = path.join(dir, pubspecRel(app));
   if (!fs.existsSync(file)) return;
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(VERSION_LINE, line));
 }
 
-function readVersionCode(dir: string): number {
-  const m = readVersionLine(dir)?.match(/\+(\d+)/);
+function readVersionCode(dir: string, app: Pick<App, 'appDir'>): number {
+  const m = readVersionLine(dir, app)?.match(/\+(\d+)/);
   return m ? Number(m[1]) : 0;
 }
 
@@ -461,7 +475,7 @@ function commitSubject(req: Request): string {
  */
 async function commitPushPublish(job: Job, branch: string, summary: string): Promise<string> {
   const { deps, app, req, dir, log } = job;
-  const versionCode = readVersionCode(dir) || maxVersionCode(deps.db, app.slug) + 1;
+  const versionCode = readVersionCode(dir, app) || maxVersionCode(deps.db, app.slug) + 1;
   await git(dir, 'add', '-A');
   await git(dir, 'commit', '-q', '-m', commitSubject(req), '-m', `Request #${req.id} via coordinating-brain.\n\n${summary}`);
 
