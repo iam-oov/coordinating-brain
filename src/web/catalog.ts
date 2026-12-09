@@ -17,6 +17,13 @@ const GAUGE = raw(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
   <circle cx="12" cy="17" r="1.6" fill="currentColor"/>
 </svg>`);
 
+const VOICE = raw(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+  <rect x="9" y="3" width="6" height="11" rx="3"/>
+  <path d="M5 11a7 7 0 0 0 14 0"/>
+  <path d="M12 18v3"/>
+  <path d="M8 21h8"/>
+</svg>`);
+
 export const APP_PAGES: AppPage[] = [
   {
     slug: 'jeep-obd2',
@@ -37,6 +44,24 @@ export const APP_PAGES: AppPage[] = [
       'A Google account to sign in.',
     ],
     icon: GAUGE,
+  },
+  {
+    slug: 'talkbuddy',
+    name: 'TalkBuddy',
+    line: 'Live voice English tutor that remembers your progress from A2 to B1.',
+    summary:
+      'TalkBuddy runs live full-duplex voice lessons with structured drills, adaptive B1 stretch prompts, quiet text corrections, and persistent session recaps.',
+    features: [
+      'Natural streaming voice replies with instant barge-in on loudspeaker.',
+      'Guided A2 to B1 curriculum with 3 quick spoken drills before free conversation.',
+      'Real-time adaptive difficulty that steps up to B1 connectors as you gain fluency.',
+      'Persistent progress, recurring error patterns, and post-call recaps per learner.',
+    ],
+    requirements: [
+      'Android 8 or newer with microphone permission.',
+      'An authorized Google account to sign in.',
+    ],
+    icon: VOICE,
   },
 ];
 

@@ -29,6 +29,7 @@ export function testSetup(): { config: Config; db: Db; dir: string } {
     GOOGLE_WEB_CLIENT_ID: GOOGLE_CLIENT_ID,
     GOOGLE_WEB_CLIENT_SECRET: 'test-secret',
     SANDBOX: 'none',
+    AUTO_APPROVE: '0',
     PUBLIC_URL: 'https://cerebro.example.test',
   } as NodeJS.ProcessEnv);
   const db = openDb(config.dbPath);

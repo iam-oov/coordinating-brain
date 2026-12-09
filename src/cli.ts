@@ -12,7 +12,7 @@
  */
 import fs from 'node:fs';
 
-import { JEEP_OBD2 } from './apps.ts';
+import { JEEP_OBD2, TALK_BUDDY } from './apps.ts';
 import { loadConfig } from './config.ts';
 import { openDb } from './db.ts';
 import {
@@ -53,6 +53,10 @@ switch (command) {
   case 'app:jeep':
     upsertApp(db, JEEP_OBD2);
     console.log(`App ${JEEP_OBD2.slug} registered.`);
+    break;
+  case 'app:talkbuddy':
+    upsertApp(db, TALK_BUDDY);
+    console.log(`App ${TALK_BUDDY.slug} registered.`);
     break;
   case 'app:list':
     for (const a of listApps(db)) console.log(`${a.slug}\t${a.name}\t${a.repoUrl}\t${a.allowedPaths.join(',')}`);
@@ -99,7 +103,7 @@ switch (command) {
   }
   default:
     console.error(
-      'Commands: app:jeep, app:list, user:link, user:grant, user:revoke, user:enable, user:disable, user:list, build:import',
+      'Commands: app:jeep, app:talkbuddy, app:list, user:link, user:grant, user:revoke, user:enable, user:disable, user:list, build:import',
     );
     process.exit(2);
 }
