@@ -4,7 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { buildServer } from '../src/server.ts';
-import { addBuild, getRequest, getUser, listRequests, saveReview, upsertApp } from '../src/store.ts';
+import { addBuild, createRequest, getRequest, getUser, listRequests, listUsers, saveReview, upsertApp } from '../src/store.ts';
 import { FORCED_LOG_LINE, RETRY_LOG_PREFIX, capitalizeFirst, fmtWhen, newestFirst, parseLog, plainText, richText, splitRuns, timeTag } from '../src/web/html.ts';
 import type { TimeFormat } from '../src/web/html.ts';
 import { JEEP_OBD2 } from '../src/apps.ts';
@@ -323,12 +323,15 @@ test('HTML escapes request text', async () => {
 test('"Also to main" is offered and stored only for an admin\'s own request', async () => {
   const s = await setup();
   await s.server.inject({ method: 'POST', url: '/api/apps/demo/requests', headers: await bearer(s, OSVALDO), payload: { text: VALID } });
-  await s.server.inject({ method: 'POST', url: '/api/apps/demo/requests', headers: await bearer(s, ADMIN), payload: { text: VALID } });
+  const admin = await webLogin(s, ADMIN, '/admin');
+  const adminUser = listUsers(s.db).find((u) => u.email === ADMIN_EMAIL);
+  assert.ok(adminUser);
+  // Seed a pending request authored by the admin to test the /admin approval form's "Also to main" checkbox.
+  createRequest(s.db, adminUser.id, 'demo', VALID);
   const [mine, theirs] = listRequests(s.db);
   assert.equal(mine.branch, `users/${mine.userId}`);
   assert.equal(theirs.branch, `users/${theirs.userId}`);
 
-  const admin = await webLogin(s, ADMIN, '/admin');
   const panel = await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } });
   assert.equal(panel.body.match(/Also to main/g)?.length, 1);
   assert.match(panel.body, new RegExp(`form="approve-${mine.id}" name="alsoMain"`));

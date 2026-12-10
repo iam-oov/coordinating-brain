@@ -191,6 +191,11 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
   async function submitUserRequest(uid: number, slug: string, text: string) {
     const pre = moderate(text);
     if (pre.reject) return { ok: false as const, error: pre.reject };
+    if (isAdminEmail(config, getUser(db, uid)?.email)) {
+      const created = createRequest(db, uid, slug, text, Date.now(), { status: 'approved' });
+      if (created.ok) wakeWorker?.();
+      return created;
+    }
     const effective = resolveAppSettings(db, config, slug);
     if (!effective.autoApprove) {
       return createRequest(db, uid, slug, text);

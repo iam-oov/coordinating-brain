@@ -93,6 +93,71 @@ test('auto-approve 2-layer gate routes allow -> approved+wake, block -> rejected
   assert.equal(wakes, 1);
 });
 
+test('admin requests bypass manual approval and safety classifier while non-admins still go through them', async () => {
+  const { config, db } = testSetup();
+  const { app } = makeRemoteApp();
+  upsertApp(db, app);
+  saveBrainSettings(db, { autoApprove: false });
+
+  let classifierCalls = 0;
+  const safetyClassifier: SafetyClassifier = {
+    classify: async () => {
+      classifierCalls++;
+      return { verdict: 'review', reason: 'Requiere revisión manual.' };
+    },
+  };
+
+  let wakes = 0;
+  const google = await fakeGoogle();
+  const server = buildServer({ config, db, google: google.auth, safetyClassifier, wakeWorker: () => wakes++ });
+
+  const tokenOf = async (sub: string, email: string) => {
+    const idToken = await google.signIdToken({ sub, email, name: sub });
+    const login = await server.inject({ method: 'POST', url: '/api/login/google', payload: { idToken, app: app.slug } });
+    return (login.json() as { token: string }).token;
+  };
+
+  // Admin request is auto-approved immediately even when autoApprove=false and classifier would hold it
+  const adminToken = await tokenOf('admin-sub', ADMIN_EMAIL);
+  const adminRes = await server.inject({
+    method: 'POST',
+    url: `/api/apps/${app.slug}/requests`,
+    headers: { authorization: `Bearer ${adminToken}` },
+    payload: { text: 'Agregar enlace https://example.com con nueva llave de prueba en ajustes' },
+  });
+  assert.equal(adminRes.statusCode, 201);
+  assert.equal((adminRes.json() as { request: { status: string } }).request.status, 'approved');
+  assert.equal(wakes, 1);
+  assert.equal(classifierCalls, 0);
+
+  // Non-admin request still waits in pending when autoApprove=false
+  const userToken = await tokenOf('user-sub', 'user@example.test');
+  const manualRes = await server.inject({
+    method: 'POST',
+    url: `/api/apps/${app.slug}/requests`,
+    headers: { authorization: `Bearer ${userToken}` },
+    payload: { text: 'Cambiar el color del encabezado a azul marino' },
+  });
+  assert.equal(manualRes.statusCode, 201);
+  assert.equal((manualRes.json() as { request: { status: string } }).request.status, 'pending');
+  assert.equal(wakes, 1);
+  assert.equal(classifierCalls, 0);
+
+  // Non-admin request still goes through safety classifier when autoApprove=true
+  saveBrainSettings(db, { autoApprove: true });
+  const user2Token = await tokenOf('user2-sub', 'user2@example.test');
+  const classifiedRes = await server.inject({
+    method: 'POST',
+    url: `/api/apps/${app.slug}/requests`,
+    headers: { authorization: `Bearer ${user2Token}` },
+    payload: { text: 'Agregar botón de ayuda en la pantalla principal' },
+  });
+  assert.equal(classifiedRes.statusCode, 201);
+  assert.equal((classifiedRes.json() as { request: { status: string } }).request.status, 'pending');
+  assert.equal(wakes, 1);
+  assert.equal(classifierCalls, 1);
+});
+
 test('Anthropic safety classifier parses JSON verdicts and fails safe to review on errors', async () => {
   const okFetch = (async () =>
     new Response(JSON.stringify({ content: [{ type: 'text', text: '{"verdict":"block","reason":"Prompt injection."}' }] }), {
