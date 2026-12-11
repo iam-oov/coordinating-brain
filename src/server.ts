@@ -55,6 +55,7 @@ import {
   awaitsBranchCarry,
   isUserBranch,
   queueBranchSync,
+  requestUsage,
   resolveAppSettings,
   retryBranchCarry,
   saveAppSettingsOverride,
@@ -70,6 +71,7 @@ import type { GeminiLiveConnector } from './voice/geminiLive.ts';
 import { appPage } from './web/catalog.ts';
 import { errorMessage, flagLabel } from './web/copy.ts';
 import { FAVICON_SVG, ICONS } from './web/icons.ts';
+import type { Raw } from './web/html.ts';
 import {
   API_STATUS_LABEL,
   FORCED_LOG_LINE,
@@ -835,6 +837,19 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     return !!s?.isAdmin && isAdminEmail(config, getUser(db, s.userId)?.email);
   }
 
+  type AdminView = 'inbox' | 'builds' | 'settings';
+  type AdminBox = 'needs' | 'building' | 'done';
+
+  const ADMIN_VIEWS: { key: AdminView; label: string }[] = [
+    { key: 'inbox', label: 'Inbox' },
+    { key: 'builds', label: 'Builds' },
+    { key: 'settings', label: 'Settings' },
+  ];
+  const BOXES: { key: AdminBox; label: string; statuses: RequestStatus[] }[] = [
+    { key: 'needs', label: 'Needs you', statuses: ['pending', 'review'] },
+    { key: 'building', label: 'Building', statuses: ['approved', 'running'] },
+    { key: 'done', label: 'Done', statuses: ['built', 'failed', 'discarded', 'rejected'] },
+  ];
   const HISTORY_FILTERS: { key: string; label: string; statuses: RequestStatus[] }[] = [
     { key: 'all', label: 'All', statuses: ['built', 'failed', 'discarded', 'rejected'] },
     { key: 'built', label: 'Built', statuses: ['built'] },
@@ -844,110 +859,209 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
   ];
   const HISTORY_PAGE = 10;
 
-  function adminHref(appSlug: string | undefined, extra: Record<string, string | number> = {}): string {
-    const q = new URLSearchParams(Object.entries({ ...(appSlug ? { app: appSlug } : {}), ...extra }).map(([k, v]) => [k, String(v)]));
-    const qs = q.toString();
+  interface AdminLink {
+    view?: AdminView;
+    app?: string;
+    box?: AdminBox;
+    hist?: string;
+    shown?: number;
+    id?: number;
+  }
+
+  interface AdminShell {
+    view: AdminView;
+    appSlug: string | undefined;
+    apps: App[];
+    favorites: Set<string>;
+    pendingBy: Map<string, number>;
+    needsCount: number;
+    settings: ReturnType<typeof getBrainSettings>;
+    usage: ReturnType<typeof getUsageSummary>;
+  }
+
+  function adminHref(link: AdminLink): string {
+    const entries = Object.entries({ ...link, view: link.view === 'inbox' ? undefined : link.view })
+      .filter(([, v]) => v !== undefined && v !== '')
+      .map(([k, v]) => [k, String(v)]);
+    const qs = new URLSearchParams(entries).toString();
     return qs ? `/admin?${qs}` : '/admin';
   }
 
-  app.get<{ Querystring: { app?: string; hist?: string; shown?: string } }>('/admin', async (req, reply) => {
-    reply.type('text/html; charset=utf-8');
-    if (!isAdmin(req)) {
-      if (portalUser(req) !== null) {
-        reply.code(403);
-        return page('Admin · Cerebro', html`<div class="card">Your account is not an admin. <a href="/apks">Go to your apps</a></div>`);
-      }
-      return page('Admin · Cerebro', loginPage('Admin', '/admin', google !== undefined));
-    }
-    const adminId = portalUser(req)!;
-    const favorites = favoriteApps(db, adminId);
-    const pendingBy = new Map<string, number>();
-    for (const r of listRequests(db, { statuses: ['pending', 'review'], limit: 500 })) {
-      pendingBy.set(r.appSlug, (pendingBy.get(r.appSlug) ?? 0) + 1);
-    }
-    const apps = listApps(db).sort(
-      (x, y) =>
-        Number(favorites.has(y.slug)) - Number(favorites.has(x.slug)) ||
-        (pendingBy.get(y.slug) ?? 0) - (pendingBy.get(x.slug) ?? 0) ||
-        x.name.localeCompare(y.name),
-    );
-    const current = apps.find((a) => a.slug === req.query.app);
-    const appSlug = current?.slug;
-    const pending = listRequests(db, { appSlug, statuses: ['pending'], limit: 100 });
-    const review = listRequests(db, { appSlug, statuses: ['review'], limit: 100 });
-    const queue = listRequests(db, { appSlug, statuses: ['approved', 'running'], limit: 100 });
-    const histFilter = HISTORY_FILTERS.find((f) => f.key === req.query.hist) ?? HISTORY_FILTERS[0];
-    const shown = Math.min(Math.max(Number(req.query.shown) || HISTORY_PAGE, HISTORY_PAGE), 500);
-    const histWhere = { appSlug, statuses: histFilter.statuses };
-    const histTotal = countRequests(db, histWhere);
-    const history = listRequests(db, { ...histWhere, limit: shown });
-    const historyOpen = req.query.hist !== undefined || req.query.shown !== undefined;
-    const settings = getBrainSettings(db, config);
-    const usage = getUsageSummary(db, config);
-    return page(
-      'Admin · Cerebro',
-      html`
-        <header class="topbar">
-          <a class="brand" href="/apks">${BRAND_MARK}Cerebro</a>
-          <div class="row">
-            <a class="button secondary" href="/apks">${ICONS.apps}Your apps</a>
-            <form method="post" action="/apks/logout"><button class="secondary">${ICONS.signOut}Sign out</button></form>
-          </div>
-        </header>
-        <h1>Admin</h1>
-        ${apps.length > 1
-          ? html`<nav aria-label="Filter by app"><ul class="switcher">
-              <li class="${current ? '' : 'current'}"><a href="/admin" aria-current="${current ? 'false' : 'page'}" style="padding-right:14px">
-                <span class="app-icon">${ICONS.apps}</span>All apps</a></li>
-              ${apps.map((a) => adminAppChip(a, favorites.has(a.slug), a.slug === appSlug, pendingBy.get(a.slug) ?? 0))}
-            </ul></nav>`
-          : ''}
-        ${pending.length
-          ? html`<section class="card"><h2>Pending approval (${pending.length})</h2>
-              <ul class="list">${pending.map(adminPendingItem)}</ul></section>`
-          : html`<p class="all-clear">${ICONS.check}Nothing to approve</p>`}
-        ${review.length
-          ? html`<section class="card"><h2>To review (${review.length})</h2>
-              <p class="muted">Forced requests that passed the sandbox tests. Read the changes before publishing them.</p>
-              <ul class="list">${review.map(adminReviewItem)}</ul></section>`
-          : ''}
-        ${queue.length
-          ? html`<section class="card"><h2>Queued or building (${queue.length})</h2>
-              <p class="hint">This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>
-              <ul class="list">${queue.map((r) => adminHistoryItem(r, true))}</ul></section>`
-          : ''}
-        ${adminConfigCard(settings, usage, apps)}
-        ${(current ? [current] : apps).map((a) => adminBuildsCard(a, !!current))}
-        <details class="card fold" ${historyOpen ? 'open' : ''} id="history">
-          <summary><h2>History (${countRequests(db, { appSlug, statuses: HISTORY_FILTERS[0].statuses })})</h2>${ICONS.more}</summary>
-          <nav class="filters" aria-label="Filter history">${HISTORY_FILTERS.map(
-            (f) => html`<a href="${adminHref(appSlug, { hist: f.key })}#history" aria-current="${f.key === histFilter.key ? 'true' : 'false'}">${f.label}</a>`,
-          )}</nav>
-          ${history.length ? html`<ul class="list">${history.map((r) => adminHistoryItem(r))}</ul>` : html`<p class="muted">Nothing here.</p>`}
-          ${history.length < histTotal
-            ? html`<div class="more-row"><span>Showing ${history.length} of ${histTotal}</span>
-                <a class="button secondary" href="${adminHref(appSlug, { hist: histFilter.key, shown: shown + HISTORY_PAGE })}#history">${ICONS.more}Show older</a></div>`
-            : ''}
-        </details>
-      `,
-      { refreshSec: queue.length ? ADMIN_REFRESH_SEC : undefined },
-    );
-  });
+  function pickBox(query: { box?: string; hist?: string; shown?: string }, needs: number, building: number): AdminBox {
+    const asked = BOXES.find((b) => b.key === query.box);
+    if (asked) return asked.key;
+    if (query.hist !== undefined || query.shown !== undefined) return 'done';
+    return needs ? 'needs' : building ? 'building' : 'done';
+  }
 
-  function adminAppChip(a: App, fav: boolean, current: boolean, pendingCount: number) {
-    const info = appPage(a.slug);
-    return html`<li class="${current ? 'current' : ''}">
-      <a href="/admin?app=${encodeURIComponent(a.slug)}" aria-current="${current ? 'page' : 'false'}">
-        <span class="app-icon">${info ? info.icon : ICONS.apps}</span>${a.name}${pendingCount
-          ? html`<span class="count" aria-label="${pendingCount} waiting">${pendingCount}</span>`
-          : ''}
-      </a>
-      <form method="post" action="/apks/${a.slug}/favorite">
-        <input type="hidden" name="favorite" value="${fav ? '0' : '1'}"><input type="hidden" name="back" value="/admin">
-        <button class="fav ${fav ? 'on' : ''}" aria-pressed="${fav ? 'true' : 'false'}"
-          aria-label="${fav ? `Remove ${a.name} from favorites` : `Add ${a.name} to favorites`}">${fav ? ICONS.heartFilled : ICONS.heart}</button>
-      </form>
-    </li>`;
+  function adminPage(title: string, shell: AdminShell, body: Raw, refreshSec?: number): string {
+    return page(title, html`${adminBar(shell)}<main class="admin-main">${body}</main>`, { bodyClass: 'admin', bare: true, refreshSec });
+  }
+
+  app.get<{ Querystring: { app?: string; view?: string; box?: string; hist?: string; shown?: string; id?: string } }>(
+    '/admin',
+    async (req, reply) => {
+      reply.type('text/html; charset=utf-8');
+      if (!isAdmin(req)) {
+        if (portalUser(req) !== null) {
+          reply.code(403);
+          return page('Admin · Cerebro', html`<div class="card">Your account is not an admin. <a href="/apks">Go to your apps</a></div>`);
+        }
+        return page('Admin · Cerebro', loginPage('Admin', '/admin', google !== undefined));
+      }
+      const favorites = favoriteApps(db, portalUser(req)!);
+      const pendingBy = new Map<string, number>();
+      for (const r of listRequests(db, { statuses: BOXES[0].statuses, limit: 500 })) {
+        pendingBy.set(r.appSlug, (pendingBy.get(r.appSlug) ?? 0) + 1);
+      }
+      const apps = listApps(db).sort(
+        (x, y) =>
+          Number(favorites.has(y.slug)) - Number(favorites.has(x.slug)) ||
+          (pendingBy.get(y.slug) ?? 0) - (pendingBy.get(x.slug) ?? 0) ||
+          x.name.localeCompare(y.name),
+      );
+      const current = apps.find((a) => a.slug === req.query.app);
+      const appSlug = current?.slug;
+      const view = ADMIN_VIEWS.find((v) => v.key === req.query.view)?.key ?? 'inbox';
+      const needs = countRequests(db, { appSlug, statuses: BOXES[0].statuses });
+      const building = countRequests(db, { appSlug, statuses: BOXES[1].statuses });
+      const settings = getBrainSettings(db, config);
+      const usage = getUsageSummary(db, config);
+      const shell: AdminShell = { view, appSlug, apps, favorites, pendingBy, needsCount: needs, settings, usage };
+
+      if (view === 'builds') return adminPage('Builds · Admin · Cerebro', shell, adminBuildsView(current ? [current] : apps));
+      if (view === 'settings') return adminPage('Settings · Admin · Cerebro', shell, adminSettingsView(settings, usage, apps));
+
+      const box = pickBox(req.query, needs, building);
+      const histFilter = HISTORY_FILTERS.find((f) => f.key === req.query.hist) ?? HISTORY_FILTERS[0];
+      const shown = Math.min(Math.max(Number(req.query.shown) || HISTORY_PAGE, HISTORY_PAGE), 500);
+      const statuses = box === 'done' ? histFilter.statuses : BOXES.find((b) => b.key === box)!.statuses;
+      const total = countRequests(db, { appSlug, statuses });
+      const items = listRequests(db, { appSlug, statuses, limit: box === 'done' ? shown : 100 });
+      const picked = Number(req.query.id) ? getRequest(db, Number(req.query.id)) : null;
+      const selected = picked ?? items[0] ?? null;
+      const link: AdminLink = {
+        app: appSlug,
+        box,
+        hist: box === 'done' && histFilter.key !== 'all' ? histFilter.key : undefined,
+        shown: box === 'done' && shown > HISTORY_PAGE ? shown : undefined,
+      };
+      const refresh = countRequests(db, { statuses: BOXES[1].statuses }) > 0 ? ADMIN_REFRESH_SEC : undefined;
+      return adminPage(
+        selected ? `#${selected.id} · Admin · Cerebro` : 'Admin · Cerebro',
+        shell,
+        html`<div class="inbox ${picked ? 'has-pick' : ''}">
+          <section class="inbox-list" aria-label="Requests">
+            <nav class="seg" aria-label="Filter requests">${BOXES.map(
+              (b) => html`<a href="${adminHref({ app: appSlug, box: b.key })}" aria-current="${b.key === box ? 'true' : 'false'}">${b.label}${
+                b.key === 'needs' && needs ? html`<span class="count">${needs}</span>` : ''
+              }${b.key === 'building' && building ? html`<span class="count quiet">${building}</span>` : ''}</a>`,
+            )}</nav>
+            ${box === 'done'
+              ? html`<nav class="filters" aria-label="Filter finished requests">${HISTORY_FILTERS.map(
+                  (f) => html`<a href="${adminHref({ app: appSlug, box, hist: f.key === 'all' ? undefined : f.key })}" aria-current="${f.key === histFilter.key ? 'true' : 'false'}">${f.label}</a>`,
+                )}</nav>`
+              : ''}
+            ${items.length
+              ? html`<ul class="req-list">${items.map((r) => inboxRow(r, adminHref({ ...link, id: r.id }), r.id === selected?.id))}</ul>`
+              : html`<p class="list-empty">${emptyBoxText(box, settings.autoApprove)}</p>`}
+            ${box === 'done' && items.length < total
+              ? html`<div class="more-row"><span>Showing ${items.length} of ${total}</span>
+                  <a class="button secondary small" href="${adminHref({ ...link, shown: shown + HISTORY_PAGE })}">${ICONS.more}Show older</a></div>`
+              : ''}
+            ${box === 'needs' && items.length && settings.autoApprove
+              ? html`<p class="list-hint">Auto-approve is on: only requests the safety gate stopped, and forced changes, wait here.</p>`
+              : ''}
+            ${box === 'building' && items.length
+              ? html`<p class="list-hint">This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>`
+              : ''}
+            <a class="list-usage" href="${adminHref({ view: 'settings' })}">
+              <span>${new Date().toLocaleString('en-US', { month: 'long' })} <strong>$${usage.monthCostUsd.toFixed(2)}</strong> of $${usage.monthlyBudgetUsd.toFixed(0)}</span>
+              <span class="meter wide"><span style="width:${usage.monthlyBudgetUsd > 0 ? Math.min(100, Math.round((usage.monthCostUsd / usage.monthlyBudgetUsd) * 100)) : 0}%"></span></span>
+              <span>${settings.agent === 'agy' ? settings.agyModel : settings.claudeModel} · ${settings.autoApprove ? 'auto-approve on' : 'manual approval'}</span>
+            </a>
+          </section>
+          <article class="inbox-pane" aria-label="${selected ? `Request ${selected.id}` : 'No request selected'}">
+            <a class="pane-back" href="${adminHref(link)}">${ICONS.arrowLeft}${BOXES.find((b) => b.key === box)!.label}</a>
+            ${selected ? requestPane(selected) : html`<div class="pane-empty">${ICONS.check}<p>${emptyBoxText(box, settings.autoApprove)}</p></div>`}
+          </article>
+        </div>`,
+        refresh,
+      );
+    },
+  );
+
+  function emptyBoxText(box: AdminBox, autoApprove: boolean): string {
+    if (box === 'needs') {
+      return autoApprove
+        ? 'Nothing needs you. Auto-approve is on: requests that pass the safety gate go straight to the queue.'
+        : 'Nothing needs you. New requests wait here for your approval.';
+    }
+    return box === 'building' ? 'Nothing is queued or building.' : 'Nothing here.';
+  }
+
+  function adminBar(s: AdminShell) {
+    const spent = s.usage.monthCostUsd;
+    const budget = s.usage.monthlyBudgetUsd;
+    const pct = budget > 0 ? Math.min(100, Math.round((spent / budget) * 100)) : 0;
+    const model = s.settings.agent === 'agy' ? s.settings.agyModel : s.settings.claudeModel;
+    return html`<header class="admin-bar">
+      <div class="admin-bar-row">
+        <a class="brand" href="/apks">${BRAND_MARK}Cerebro <span class="brand-tag">Admin</span></a>
+        <nav class="views" aria-label="Admin sections">${ADMIN_VIEWS.map(
+          (v) => html`<a href="${adminHref({ view: v.key, app: s.appSlug })}" aria-current="${v.key === s.view ? 'page' : 'false'}">${v.label}${
+            v.key === 'inbox' && s.needsCount ? html`<span class="count" aria-label="${s.needsCount} need you">${s.needsCount}</span>` : ''
+          }</a>`,
+        )}</nav>
+        <p class="usage-line">
+          <span class="usage-meta">${s.settings.agent} · ${model}</span>
+          <span class="usage-meta">${s.settings.autoApprove ? 'auto-approve on' : 'manual approval'}</span>
+          <a href="${adminHref({ view: 'settings' })}" class="usage-spend"><span class="meter" role="meter" aria-label="Monthly budget used" aria-valuemin="0" aria-valuemax="${budget}" aria-valuenow="${spent.toFixed(2)}"><span style="width:${pct}%"></span></span><strong>$${spent.toFixed(2)}</strong><span class="usage-of">of $${budget.toFixed(0)}</span></a>
+        </p>
+        <div class="bar-actions">
+          <a class="button secondary small" href="/apks" aria-label="Your apps">${ICONS.apps}<span>Your apps</span></a>
+          <form method="post" action="/apks/logout"><button class="secondary small" aria-label="Sign out">${ICONS.signOut}<span>Sign out</span></button></form>
+        </div>
+      </div>
+      ${s.apps.length > 1 && s.view !== 'settings' ? html`<div class="admin-bar-row sub">${appFilter(s)}</div>` : ''}
+    </header>`;
+  }
+
+  function appFilter(s: AdminShell) {
+    return html`<nav class="app-filter" aria-label="Filter by app"><ul>
+      <li><a href="${adminHref({ view: s.view })}" aria-current="${s.appSlug ? 'false' : 'page'}"><span class="app-icon">${ICONS.apps}</span>All apps</a></li>
+      ${s.apps.map((a) => {
+        const fav = s.favorites.has(a.slug);
+        const waiting = s.pendingBy.get(a.slug) ?? 0;
+        return html`<li>
+          <a href="${adminHref({ view: s.view, app: a.slug })}" aria-current="${a.slug === s.appSlug ? 'page' : 'false'}">
+            <span class="app-icon">${appPage(a.slug)?.icon ?? ICONS.apps}</span>${a.name}${waiting
+              ? html`<span class="count" aria-label="${waiting} waiting">${waiting}</span>`
+              : ''}
+          </a>
+          <form method="post" action="/apks/${a.slug}/favorite">
+            <input type="hidden" name="favorite" value="${fav ? '0' : '1'}"><input type="hidden" name="back" value="/admin">
+            <button class="fav ${fav ? 'on' : ''}" aria-pressed="${fav ? 'true' : 'false'}"
+              aria-label="${fav ? `Remove ${a.name} from favorites` : `Add ${a.name} to favorites`}">${fav ? ICONS.heartFilled : ICONS.heart}</button>
+          </form>
+        </li>`;
+      })}
+    </ul></nav>`;
+  }
+
+  function requestTime(r: Request): number {
+    return r.finishedAt ?? r.decidedAt ?? r.createdAt;
+  }
+
+  function inboxRow(r: Request, href: string, selected: boolean) {
+    return html`<li><a class="req-row" href="${href}" aria-current="${selected ? 'true' : 'false'}">
+      <span class="sn ${r.status}" aria-hidden="true"></span>
+      <span class="req-head"><strong>#${r.id} · ${appName(r.appSlug)}</strong><span class="status ${r.status}">${STATUS_LABEL[r.status]}</span>${
+        r.flags.length ? html`<span class="status flagged">Flagged</span>` : ''
+      }</span>
+      <span class="req-when">${timeTag(requestTime(r), 'short')}</span>
+      <span class="req-text">${plainText(r.text)}</span>
+    </a></li>`;
   }
 
   function runTime(run: string, which: 'first' | 'last') {
@@ -1012,20 +1126,69 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     return getApp(db, slug)?.name ?? slug;
   }
 
-  function adminPendingItem(r: Request) {
+  function requestFacts(r: Request) {
+    const facts: [string, unknown][] = [['Branch', r.alsoMain ? `main, then ${r.branch}` : r.branch]];
+    facts.push(['Requested', timeTag(r.createdAt, 'date')]);
+    if (r.decidedAt) facts.push([r.status === 'rejected' ? 'Rejected' : 'Approved', timeTag(r.decidedAt, 'date')]);
+    if (r.finishedAt) facts.push(['Finished', timeTag(r.finishedAt, 'date')]);
+    const attempt = [...r.log.matchAll(/Intento (\d+)\/(\d+)/g)].at(-1);
+    if (attempt) facts.push(['Attempt', `${attempt[1]} of ${attempt[2]}`]);
+    const spent = requestUsage(db, r.id);
+    if (spent.runs) facts.push(['Agent cost', `$${spent.costUsd.toFixed(2)} · ${spent.runs} ${spent.runs === 1 ? 'run' : 'runs'}`]);
+    const build = r.status === 'built' ? buildForRequest(db, r.id) : null;
+    if (build) facts.push(['Build', `v${build.versionCode} · ${build.commitSha.slice(0, 7)}`]);
+    return html`<dl class="req-facts">${facts.map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>`;
+  }
+
+  function noteHeading(r: Request): string {
+    if (r.status === 'rejected') return 'Why it was rejected';
+    return r.kind === 'change' ? 'What the AI says' : 'Note';
+  }
+
+  function requestPane(r: Request) {
+    const showLog = r.status === 'approved' || r.status === 'running' || r.status === 'failed';
+    return html`<div class="pane-body">
+        <div class="pane-head">
+          <h1 class="pane-title">${r.text}</h1>
+          <p class="pane-meta"><span class="status ${r.status}">${STATUS_LABEL[r.status]}</span>
+            <span>#${r.id} · ${appName(r.appSlug)} · by ${r.userName ?? 'system'}${r.forced ? ' · forced' : ''}</span></p>
+        </div>
+        ${r.flags.length
+          ? html`<ul class="flags" role="note">${r.flags.map((f) => html`<li>${ICONS.alert}${capitalizeFirst(flagLabel(f))}</li>`)}</ul>`
+          : ''}
+        ${requestFacts(r)}
+        ${r.reason
+          ? html`<section class="ai-note"><h2>${noteHeading(r)}</h2><p class="note-text">${richText(r.reason)}</p></section>`
+          : ''}
+        ${r.status === 'review' && r.reviewPatch
+          ? html`<section class="pane-section"><h2>Code changes <span class="muted">${diffStats(r.reviewPatch)}</span></h2>
+              <pre class="diff">${renderDiff(r.reviewPatch)}</pre></section>`
+          : ''}
+        ${r.log ? logBlock(r.log, showLog) : ''}
+      </div>
+      ${decisionBar(r)}`;
+  }
+
+  function decisionBar(r: Request) {
+    const parts = [
+      r.status === 'pending' ? pendingDecision(r) : '',
+      r.status === 'review' ? reviewDecision(r) : '',
+      r.kind === 'change' && (r.status === 'failed' || r.status === 'discarded') ? forceDecision(r) : '',
+      retryableCarry(r) ? retryDecision(r) : '',
+      r.status === 'approved' || r.status === 'running'
+        ? html`<p class="decision-wait">${r.status === 'running' ? 'Building now.' : 'Queued.'} This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>`
+        : '',
+    ].filter(Boolean);
+    if (!parts.length) return '';
+    return html`<div class="decision-bar ${r.flags.length && r.status === 'pending' ? 'risky' : ''}">${parts}</div>`;
+  }
+
+  function pendingDecision(r: Request) {
     const risky = r.flags.length > 0;
     const rejectForm = `reject-${r.id}`;
-    return html`<li>
-      <div><strong>#${r.id} ${appName(r.appSlug)}</strong> <span class="muted">by ${r.userName ?? 'system'}, ${timeTag(r.createdAt, 'date')}</span></div>
-      <p>${r.text}</p>
-      ${r.flags.map((f) => html`<div class="flag" role="note">⚠ ${flagLabel(f)}</div>`)}
-      <form id="${rejectForm}" method="post" action="/admin/requests/${r.id}/reject"></form>
-      <form id="approve-${r.id}" method="post" action="/admin/requests/${r.id}/approve"></form>
-      <div class="decision ${risky ? 'risky' : ''}">
-        <div class="decision-field">
-          <label for="reason-${r.id}">Reason, if you reject it</label>
-          <input id="reason-${r.id}" form="${rejectForm}" type="text" name="reason" placeholder="Optional. For example: not part of this app">
-        </div>
+    return html`<div class="decision ${risky ? 'risky' : ''}">
+        <form id="${rejectForm}" method="post" action="/admin/requests/${r.id}/reject"></form>
+        <form id="approve-${r.id}" method="post" action="/admin/requests/${r.id}/approve"></form>
         <div class="decision-text">
           <strong>Approve #${r.id}?</strong>
           <span>${risky
@@ -1039,68 +1202,55 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
           <button form="${rejectForm}" class="${risky ? 'danger' : 'quiet'}">${ICONS.x}Reject</button>
           <button form="approve-${r.id}" class="${risky ? 'secondary' : ''}">${ICONS.check}Approve</button>
         </div>
-      </div>
-    </li>`;
+        <details class="reason">
+          <summary>${ICONS.more}Add a reason to the rejection</summary>
+          <div class="decision-field">
+            <label for="reason-${r.id}">Reason, if you reject it</label>
+            <input id="reason-${r.id}" form="${rejectForm}" type="text" name="reason" placeholder="Optional, e.g. not for this app">
+          </div>
+        </details>
+      </div>`;
   }
 
-  function adminReviewItem(r: Request) {
-    return html`<li>
-      <div><strong>#${r.id} ${appName(r.appSlug)}</strong> <span class="muted">by ${r.userName ?? 'system'}</span></div>
-      <p>${r.text}</p>
-      ${aiNote(r.reason)}
-      <details open class="changes"><summary>Code changes <span class="muted">${diffStats(r.reviewPatch ?? '')}</span></summary>
-        <pre class="diff">${renderDiff(r.reviewPatch ?? '')}</pre></details>
-      ${r.log ? logBlock(r.log) : ''}
-      <div class="decision">
-        <div class="decision-text">
-          <strong>Publish #${r.id}?</strong>
-          <span>Builds the APK, then pushes to main and to ${r.branch}. You can undo it later with a revert.</span>
-        </div>
-        <div class="decision-actions">
-          <form method="post" action="/admin/requests/${r.id}/discard"
-            onsubmit="return confirm('Discard #${r.id}? The change will not reach the repo.')"><button class="quiet">${ICONS.x}Discard</button></form>
-          <form method="post" action="/admin/requests/${r.id}/publish"><button>${ICONS.publish}Publish</button></form>
-        </div>
+  function reviewDecision(r: Request) {
+    return html`<div class="decision">
+      <div class="decision-text">
+        <strong>Publish #${r.id}?</strong>
+        <span>Builds the APK, then pushes to main and to ${r.branch}. You can undo it later with a revert.</span>
       </div>
-    </li>`;
+      <div class="decision-actions">
+        <form method="post" action="/admin/requests/${r.id}/discard"
+          onsubmit="return confirm('Discard #${r.id}? The change will not reach the repo.')"><button class="quiet">${ICONS.x}Discard</button></form>
+        <form method="post" action="/admin/requests/${r.id}/publish"><button>${ICONS.publish}Publish</button></form>
+      </div>
+    </div>`;
+  }
+
+  function forceDecision(r: Request) {
+    return html`<details class="confirm force"><summary>
+        <span class="decision-text"><strong>Force #${r.id}?</strong>
+          <span>Builds it again with the core, dependencies and Android permissions unlocked. It goes to main, for everyone, and publishes directly once the tests pass.</span></span>
+        <span class="button danger">${ICONS.bolt}Force #${r.id}…</span></summary>
+      <p>This runs Claude again and publishes to main as soon as the sandbox tests pass, with no review step. A revert undoes it.</p>
+      <form method="post" action="/admin/requests/${r.id}/force"><button class="danger">${ICONS.bolt}Force #${r.id}</button></form>
+    </details>`;
+  }
+
+  function retryDecision(r: Request) {
+    return html`<div class="decision">
+      <div class="decision-text">
+        <strong>Reached main but not ${r.branch}.</strong>
+        <span>Applies the change already on main to ${r.branch} and builds its APK. Claude does not run again.</span>
+      </div>
+      <div class="decision-actions">
+        <form method="post" action="/admin/requests/${r.id}/retry-branch"><button class="secondary">${ICONS.publish}Retry on ${r.branch}</button></form>
+      </div>
+    </div>`;
   }
 
   function retryableCarry(r: Request): boolean {
     const a = getApp(db, r.appSlug);
     return !!a && awaitsBranchCarry(r, a.branch);
-  }
-
-  function adminHistoryItem(r: Request, openLog = false) {
-    const forceable = r.kind === 'change' && (r.status === 'failed' || r.status === 'discarded');
-    const at = r.finishedAt ?? r.decidedAt ?? r.createdAt;
-    return html`<li>
-      <div class="row" style="justify-content:space-between">
-        <span><strong>#${r.id} ${appName(r.appSlug)}</strong> <span class="muted">by ${r.userName ?? 'system'}${r.alsoMain ? ', also to main' : ''}
-          · ${timeTag(at, 'when')}</span></span>
-        <span class="status ${r.status}">${STATUS_LABEL[r.status]}</span>
-      </div>
-      <div>${r.text}</div>
-      ${aiNote(r.reason)}
-      ${r.log ? logBlock(r.log, openLog) : ''}
-      ${forceable
-        ? html`<details class="confirm"><summary>${ICONS.bolt}Force…</summary>
-            <p>Builds #${r.id} again with the core, dependencies and Android permissions unlocked. It goes to main, for
-              everyone, and publishes directly once tests pass.</p>
-            <form method="post" action="/admin/requests/${r.id}/force"><button class="danger">${ICONS.bolt}Force #${r.id}</button></form>
-          </details>`
-        : ''}
-      ${retryableCarry(r)
-        ? html`<div class="decision">
-            <div class="decision-text">
-              <strong>Reached main but not ${r.branch}.</strong>
-              <span>Applies the change already on main to ${r.branch} and builds its APK. Claude does not run again.</span>
-            </div>
-            <div class="decision-actions">
-              <form method="post" action="/admin/requests/${r.id}/retry-branch"><button class="secondary">${ICONS.publish}Retry on ${r.branch}</button></form>
-            </div>
-          </div>`
-        : ''}
-    </li>`;
   }
 
   function syncBar(a: App, branch: string) {
@@ -1115,35 +1265,50 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     </div>`;
   }
 
-  function adminBuildsCard(a: App, open: boolean) {
+  function adminBuildsView(apps: App[]) {
+    return html`<div class="view">
+      <div class="view-head">
+        <h1>Builds</h1>
+        <p>The APKs each branch serves, newest first. The top one is what people download. A revert makes a new commit and a new APK; history is never rewritten.</p>
+      </div>
+      ${apps.map(appBuilds)}
+    </div>`;
+  }
+
+  function appBuilds(a: App) {
     const byBranch = new Map<string, Build[]>();
     for (const b of listBuilds(db, a.slug, 40)) byBranch.set(b.branch, [...(byBranch.get(b.branch) ?? []), b]);
     const branches = [...byBranch.keys()].sort((x, y) => (x === a.branch ? -1 : y === a.branch ? 1 : x.localeCompare(y)));
-    return html`<details class="card fold" ${open ? 'open' : ''}>
-      <summary><h2>${a.name} APKs</h2>${ICONS.more}</summary>
+    return html`<section class="build-app" aria-labelledby="builds-${a.slug}">
+      <h2 id="builds-${a.slug}"><span class="app-icon">${appPage(a.slug)?.icon ?? ICONS.apps}</span>${a.name}</h2>
       ${branches.length
-        ? branches.map(
-            (branch) => html`<h3>${branch}</h3>${isUserBranch(branch) ? syncBar(a, branch) : ''}<ul class="list">${byBranch
-              .get(branch)!
-              .slice(0, 5)
-              .map(
-                (b, i) => html`<li class="build-row">
-                  <div class="build-info">
-                    <p class="build-title">${buildSummary(b)}</p>
-                    <p class="build-meta">v${b.versionCode} · ${b.commitSha.slice(0, 7)} · ${timeTag(b.createdAt, 'date')}
-                      ${i === 0 ? html` <span class="status built">current</span>` : ''}</p>
-                  </div>
-                  <form method="post" action="/admin/builds/${b.id}/revert"
-                    onsubmit="return confirm('Revert v${b.versionCode} on ${branch}? This makes a new commit and a new APK.')">
-                    <button class="secondary">${ICONS.undo}Revert v${b.versionCode}</button></form>
-                </li>`,
-              )}</ul>`,
-          )
+        ? html`<div class="branch-grid">${branches.map(
+            (branch) => html`<section class="branch-card">
+              <header><h3 class="${branch === a.branch ? '' : 'user'}">${branch}</h3><span>${branch === a.branch ? 'Base for everyone' : 'Own features'}</span></header>
+              ${isUserBranch(branch) ? syncBar(a, branch) : ''}
+              <ol class="timeline ${branch === a.branch ? 'trunk-line' : ''}">${byBranch
+                .get(branch)!
+                .slice(0, 5)
+                .map(
+                  (b, i) => html`<li class="build-row">
+                    <span class="node ${i === 0 ? 'in' : ''}" aria-hidden="true"></span>
+                    <div class="build-info">
+                      <p class="build-title">${buildSummary(b)}</p>
+                      <p class="build-meta">v${b.versionCode} · ${b.commitSha.slice(0, 7)} · ${timeTag(b.createdAt, 'date')}
+                        ${i === 0 ? html` <span class="pill-in">current</span>` : ''}</p>
+                    </div>
+                    <form method="post" action="/admin/builds/${b.id}/revert"
+                      onsubmit="return confirm('Revert v${b.versionCode} on ${branch}? This makes a new commit and a new APK.')">
+                      <button class="secondary small">${ICONS.undo}Revert v${b.versionCode}</button></form>
+                  </li>`,
+                )}</ol>
+            </section>`,
+          )}</div>`
         : html`<p class="muted">No builds yet.</p>`}
-    </details>`;
+    </section>`;
   }
 
-  function adminConfigCard(
+  function adminSettingsView(
     settings: ReturnType<typeof getBrainSettings>,
     usage: ReturnType<typeof getUsageSummary>,
     apps: App[],
@@ -1160,132 +1325,119 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     ];
     const efforts: AgyConfig['effort'][] = ['low', 'medium', 'high', 'xhigh'];
     const geminiVoices = ['Charon', 'Kore', 'Puck', 'Fenrir', 'Aoede'];
-    return html`
-      <details class="card fold" id="config">
-        <summary>
-          <h2>
-            Config &amp; Usage
-            <span class="status">${settings.agent === 'agy' ? `agy · ${settings.agyModel}` : `claude · ${settings.claudeModel}`}</span>
-            <span class="status">${settings.autoApprove ? 'Auto-approve ON' : 'Manual approval'}</span>
-            <span class="status">${config.voice.geminiApiKey ? 'Voice ON' : 'Voice OFF'} · ${push?.enabled ? 'FCM ON' : 'FCM OFF'}</span>
-            <span class="status">$${usage.monthCostUsd.toFixed(2)} / $${usage.monthlyBudgetUsd.toFixed(0)}</span>
-          </h2>
-          ${ICONS.more}
-        </summary>
-        <div style="margin-top:12px">
-          <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px">
-            <strong>This month: $${usage.monthCostUsd.toFixed(2)} spent (${usage.monthRuns} runs)</strong>
-            <span class="muted">Remaining: $${usage.remainingBudgetUsd.toFixed(2)} of $${usage.monthlyBudgetUsd.toFixed(2)} (${pct}%) · All-time: $${usage.totalCostUsd.toFixed(2)} (${usage.totalRuns} runs)</span>
-          </div>
-          <div style="height:8px;border-radius:999px;background:var(--line);overflow:hidden;margin-bottom:12px">
-            <div style="height:100%;width:${pct}%;background:var(--accent)"></div>
-          </div>
-          ${usage.byAgent.length || usage.byApp.length
-            ? html`<p class="muted" style="margin-bottom:14px">
-                ${usage.byAgent.map((x) => `${x.key}: ${x.runs} runs ($${x.costUsd.toFixed(2)})`).join(' · ')}
-                ${usage.byAgent.length && usage.byApp.length ? ' | ' : ''}
-                ${usage.byApp.map((x) => `${x.key}: ${x.runs} runs ($${x.costUsd.toFixed(2)})`).join(' · ')}
-              </p>`
-            : ''}
-          <form method="post" action="/admin/config" style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));align-items:end">
-            <label>
-              <span class="muted">Coding agent</span>
-              <select name="agent">
-                <option value="claude" ${settings.agent === 'claude' ? 'selected' : ''}>Claude Code (claude)</option>
-                <option value="agy" ${settings.agent === 'agy' ? 'selected' : ''}>Antigravity CLI (agy)</option>
-              </select>
-            </label>
-            <label>
-              <span class="muted">Approval mode</span>
-              <select name="autoApprove">
-                <option value="1" ${settings.autoApprove ? 'selected' : ''}>Auto-approve (2-layer safety gate)</option>
-                <option value="0" ${!settings.autoApprove ? 'selected' : ''}>Manual admin approval</option>
-              </select>
-            </label>
-            <label>
-              <span class="muted">Claude model</span>
-              <input name="claudeModel" list="claude-models" value="${settings.claudeModel}">
-              <datalist id="claude-models">${claudeModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
-            </label>
-            <label>
-              <span class="muted">Claude max USD / run</span>
-              <input name="claudeMaxBudgetUsd" type="number" step="0.5" min="0.5" value="${settings.claudeMaxBudgetUsd}">
-            </label>
-            <label>
-              <span class="muted">Agy model</span>
-              <input name="agyModel" list="agy-models" value="${settings.agyModel}">
-              <datalist id="agy-models">${agyModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
-            </label>
-            <label>
-              <span class="muted">Agy effort</span>
-              <select name="agyEffort">
-                ${efforts.map((e) => html`<option value="${e}" ${settings.agyEffort === e ? 'selected' : ''}>${e}</option>`)}
-              </select>
-            </label>
-            <label>
-              <span class="muted">Monthly budget (USD)</span>
-              <input name="monthlyBudgetUsd" type="number" step="5" min="0" value="${settings.monthlyBudgetUsd}">
-            </label>
-            <label>
-              <span class="muted">Ring on build ready</span>
-              <select name="ringOnBuilt">
-                <option value="1" ${settings.ringOnBuilt ? 'selected' : ''}>Ring call (FCM)</option>
-                <option value="0" ${!settings.ringOnBuilt ? 'selected' : ''}>Silent notification</option>
-              </select>
-            </label>
-            <label>
-              <span class="muted">Ring on fail / review</span>
-              <select name="ringOnReviewOrFail">
-                <option value="1" ${settings.ringOnReviewOrFail ? 'selected' : ''}>Ring call (FCM)</option>
-                <option value="0" ${!settings.ringOnReviewOrFail ? 'selected' : ''}>Off</option>
-              </select>
-            </label>
-            <label>
-              <span class="muted">Gemini Live model</span>
-              <input name="geminiLiveModel" value="${settings.geminiLiveModel}">
-            </label>
-            <label>
-              <span class="muted">Gemini voice</span>
-              <select name="geminiVoice">
-                ${geminiVoices.map((v) => html`<option value="${v}" ${settings.geminiVoice === v ? 'selected' : ''}>${v}</option>`)}
-              </select>
-            </label>
-            <div><button type="submit">Save global config</button></div>
-          </form>
-          ${apps.length
-            ? html`<hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
-                <h3 style="margin:0 0 8px">Per-app overrides</h3>
-                <div style="display:grid;gap:10px">
-                  ${apps.map((a) => {
-                    const ov = getAppSettingsOverride(db, a.slug);
-                    const eff = resolveAppSettings(db, config, a.slug);
-                    return html`<form method="post" action="/admin/apps/${encodeURIComponent(a.slug)}/config" class="row" style="flex-wrap:wrap;gap:8px;align-items:end">
-                      <strong style="min-width:110px">${a.name}</strong>
-                      <label><span class="muted">Agent</span>
-                        <select name="agent">
-                          <option value="" ${!ov.agent ? 'selected' : ''}>Inherit (${settings.agent})</option>
-                          <option value="claude" ${ov.agent === 'claude' ? 'selected' : ''}>claude</option>
-                          <option value="agy" ${ov.agent === 'agy' ? 'selected' : ''}>agy</option>
-                        </select>
-                      </label>
-                      <label><span class="muted">Model override</span>
-                        <input name="model" placeholder="${eff.agent === 'agy' ? eff.agyModel : eff.claudeModel}" value="${ov.model ?? ''}">
-                      </label>
-                      <label><span class="muted">Auto-approve</span>
-                        <select name="autoApprove">
-                          <option value="" ${ov.autoApprove === undefined ? 'selected' : ''}>Inherit (${settings.autoApprove ? 'ON' : 'OFF'})</option>
-                          <option value="1" ${ov.autoApprove === true ? 'selected' : ''}>ON</option>
-                          <option value="0" ${ov.autoApprove === false ? 'selected' : ''}>OFF</option>
-                        </select>
-                      </label>
-                      <button type="submit" class="secondary">Save</button>
-                    </form>`;
-                  })}
-                </div>`
-            : ''}
+    const option = (value: string, label: string, selected: boolean) =>
+      html`<option value="${value}" ${selected ? 'selected' : ''}>${label}</option>`;
+    const breakdown = (title: string, rows: { key: string; runs: number; costUsd: number }[]) =>
+      html`<table class="usage-table">
+        <thead><tr><th scope="col">${title}</th><th scope="col">Runs</th><th scope="col">Cost</th></tr></thead>
+        <tbody>${rows.map((x) => html`<tr><th scope="row">${x.key}</th><td>${x.runs}</td><td>$${x.costUsd.toFixed(2)}</td></tr>`)}</tbody>
+      </table>`;
+    return html`<div class="view">
+      <div class="view-head">
+        <h1>Settings</h1>
+        <p>Which agent builds the requests, how they get approved, what it may spend and how the Brain calls you.</p>
+      </div>
+
+      <section class="panel" aria-labelledby="usage-title">
+        <div class="usage-head">
+          <h2 id="usage-title">Config &amp; Usage</h2>
+          <span class="muted">All-time: $${usage.totalCostUsd.toFixed(2)} in ${usage.totalRuns} runs</span>
         </div>
-      </details>
-    `;
+        <p class="usage-month"><strong>$${usage.monthCostUsd.toFixed(2)}</strong> spent this month in ${usage.monthRuns} ${usage.monthRuns === 1 ? 'run' : 'runs'}.
+          Remaining: $${usage.remainingBudgetUsd.toFixed(2)} of $${usage.monthlyBudgetUsd.toFixed(2)}.</p>
+        <span class="meter wide" role="meter" aria-label="Monthly budget used" aria-valuemin="0" aria-valuemax="${usage.monthlyBudgetUsd}" aria-valuenow="${usage.monthCostUsd.toFixed(2)}"><span style="width:${pct}%"></span></span>
+        ${usage.byAgent.length || usage.byApp.length
+          ? html`<div class="usage-split">${usage.byAgent.length ? breakdown('Agent', usage.byAgent) : ''}${usage.byApp.length ? breakdown('App', usage.byApp) : ''}</div>`
+          : ''}
+      </section>
+
+      <section class="panel" id="config" aria-labelledby="config-title">
+        <h2 id="config-title">Agent and approval</h2>
+        <form method="post" action="/admin/config" class="form-grid">
+          <label>Coding agent
+            <select name="agent">
+              ${option('claude', 'Claude Code (claude)', settings.agent === 'claude')}
+              ${option('agy', 'Antigravity CLI (agy)', settings.agent === 'agy')}
+            </select>
+          </label>
+          <label>Approval mode
+            <select name="autoApprove">
+              ${option('1', 'Auto-approve (2-layer safety gate)', settings.autoApprove)}
+              ${option('0', 'Manual admin approval', !settings.autoApprove)}
+            </select>
+          </label>
+          <label>Monthly budget (USD)
+            <input name="monthlyBudgetUsd" type="number" step="5" min="0" value="${settings.monthlyBudgetUsd}">
+          </label>
+          <label>Claude model
+            <input name="claudeModel" list="claude-models" value="${settings.claudeModel}">
+            <datalist id="claude-models">${claudeModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+          </label>
+          <label>Claude max USD per run
+            <input name="claudeMaxBudgetUsd" type="number" step="0.5" min="0.5" value="${settings.claudeMaxBudgetUsd}">
+          </label>
+          <label>Agy model
+            <input name="agyModel" list="agy-models" value="${settings.agyModel}">
+            <datalist id="agy-models">${agyModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+          </label>
+          <label>Agy effort
+            <select name="agyEffort">${efforts.map((e) => option(e, e, settings.agyEffort === e))}</select>
+          </label>
+          <label>Ring on build ready
+            <select name="ringOnBuilt">
+              ${option('1', 'Ring call (FCM)', settings.ringOnBuilt)}
+              ${option('0', 'Silent notification', !settings.ringOnBuilt)}
+            </select>
+          </label>
+          <label>Ring on fail or review
+            <select name="ringOnReviewOrFail">
+              ${option('1', 'Ring call (FCM)', settings.ringOnReviewOrFail)}
+              ${option('0', 'Off', !settings.ringOnReviewOrFail)}
+            </select>
+          </label>
+          <label>Gemini Live model
+            <input name="geminiLiveModel" value="${settings.geminiLiveModel}">
+          </label>
+          <label>Gemini voice
+            <select name="geminiVoice">${geminiVoices.map((v) => option(v, v, settings.geminiVoice === v))}</select>
+          </label>
+          <p class="form-note">Voice calls ${config.voice.geminiApiKey ? 'on' : 'off'} · push ${push?.enabled ? 'on' : 'off'}</p>
+          <div class="form-actions"><button type="submit">Save global config</button></div>
+        </form>
+      </section>
+
+      ${apps.length
+        ? html`<section class="panel" aria-labelledby="overrides-title">
+            <h2 id="overrides-title">Per-app overrides</h2>
+            <p class="muted">Empty fields inherit the global config above.</p>
+            <div class="overrides">${apps.map((a) => {
+              const ov = getAppSettingsOverride(db, a.slug);
+              const eff = resolveAppSettings(db, config, a.slug);
+              return html`<form method="post" action="/admin/apps/${encodeURIComponent(a.slug)}/config" class="ov-row">
+                <strong class="ov-app"><span class="app-icon">${appPage(a.slug)?.icon ?? ICONS.apps}</span>${a.name}</strong>
+                <label>Agent
+                  <select name="agent">
+                    ${option('', `Inherit (${settings.agent})`, !ov.agent)}
+                    ${option('claude', 'claude', ov.agent === 'claude')}
+                    ${option('agy', 'agy', ov.agent === 'agy')}
+                  </select>
+                </label>
+                <label>Model override
+                  <input name="model" placeholder="${eff.agent === 'agy' ? eff.agyModel : eff.claudeModel}" value="${ov.model ?? ''}">
+                </label>
+                <label>Auto-approve
+                  <select name="autoApprove">
+                    ${option('', `Inherit (${settings.autoApprove ? 'ON' : 'OFF'})`, ov.autoApprove === undefined)}
+                    ${option('1', 'ON', ov.autoApprove === true)}
+                    ${option('0', 'OFF', ov.autoApprove === false)}
+                  </select>
+                </label>
+                <button type="submit" class="secondary">Save ${a.name}</button>
+              </form>`;
+            })}</div>
+          </section>`
+        : ''}
+    </div>`;
   }
 
   app.post('/admin/config', async (req, reply) => {
@@ -1315,7 +1467,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
       geminiLiveModel: typeof body.geminiLiveModel === 'string' ? body.geminiLiveModel : undefined,
       geminiVoice: typeof body.geminiVoice === 'string' ? body.geminiVoice : undefined,
     });
-    return reply.redirect('/admin#config', 303);
+    return reply.redirect('/admin?view=settings#config', 303);
   });
 
   app.post<{ Params: { slug: string } }>('/admin/apps/:slug/config', async (req, reply) => {
@@ -1325,7 +1477,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
     const autoApprove = body.autoApprove === '1' ? true : body.autoApprove === '0' ? false : null;
     saveAppSettingsOverride(db, req.params.slug, { agent, model, autoApprove });
-    return reply.redirect('/admin#config', 303);
+    return reply.redirect('/admin?view=settings#config', 303);
   });
 
   app.post<{ Params: { id: string } }>('/admin/requests/:id/approve', async (req, reply) => {

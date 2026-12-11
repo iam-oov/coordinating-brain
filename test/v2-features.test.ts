@@ -233,7 +233,7 @@ test('Admin config dashboard saves global & per-app settings and displays usage 
   assert.equal(Number(usage.monthCostUsd.toFixed(2)), 1.6);
   assert.equal(Number(usage.remainingBudgetUsd.toFixed(2)), 78.4);
 
-  const adminHtml = await server.inject({ method: 'GET', url: '/admin', headers: { cookie: sessionCookie } });
+  const adminHtml = await server.inject({ method: 'GET', url: '/admin?view=settings', headers: { cookie: sessionCookie } });
   assert.equal(adminHtml.statusCode, 200);
   assert.ok(adminHtml.body.includes('Config &amp; Usage'));
   assert.ok(adminHtml.body.includes('$1.60'));
