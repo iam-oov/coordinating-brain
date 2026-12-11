@@ -165,7 +165,11 @@ function buildJson(b: Build | null) {
   return b ? { versionCode: b.versionCode, commit: b.commitSha.slice(0, 7), createdAt: b.createdAt } : null;
 }
 
-function requestJson(db: Db, r: Request) {
+function isForceableRequest(r: Request): boolean {
+  return r.kind === 'change' && (r.status === 'failed' || r.status === 'discarded' || r.status === 'rejected');
+}
+
+function requestJson(db: Db, r: Request, admin = false) {
   return {
     id: r.id,
     kind: r.kind,
@@ -175,6 +179,7 @@ function requestJson(db: Db, r: Request) {
     reason: r.reason ? plainText(r.reason) : r.reason,
     createdAt: r.createdAt,
     finishedAt: r.finishedAt,
+    forceable: admin && isForceableRequest(r),
     build: buildJson(buildForRequest(db, r.id)),
   };
 }
@@ -378,8 +383,9 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const uid = apiUser(req, reply);
     if (uid === null) return reply;
     if (!allowedApp(uid, req.params.slug, reply)) return reply;
+    const admin = isAdminEmail(config, getUser(db, uid)?.email);
     return {
-      requests: listRequests(db, { userId: uid, appSlug: req.params.slug, limit: 20 }).map((r) => requestJson(db, r)),
+      requests: listRequests(db, { userId: uid, appSlug: req.params.slug, limit: 20 }).map((r) => requestJson(db, r, admin)),
     };
   });
 
@@ -390,7 +396,29 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const text = String((req.body as { text?: unknown } | undefined)?.text ?? '');
     const res = await submitUserRequest(uid, req.params.slug, text);
     if (!res.ok) return reply.code(400).send({ error: res.error });
-    return reply.code(201).send({ request: requestJson(db, res.request) });
+    const admin = isAdminEmail(config, getUser(db, uid)?.email);
+    return reply.code(201).send({ request: requestJson(db, res.request, admin) });
+  });
+
+  app.post<{ Params: { slug: string; id: string } }>('/api/apps/:slug/requests/:id/force', async (req, reply) => {
+    const uid = apiUser(req, reply);
+    if (uid === null) return reply;
+    if (!allowedApp(uid, req.params.slug, reply)) return reply;
+    if (!isAdminEmail(config, getUser(db, uid)?.email)) {
+      return reply.code(403).send({ error: 'Solo el administrador puede forzar solicitudes.' });
+    }
+    const id = Number(req.params.id);
+    const target = Number.isInteger(id) ? getRequest(db, id) : null;
+    if (!target || target.appSlug !== req.params.slug) {
+      return reply.code(404).send({ error: 'Solicitud no encontrada.' });
+    }
+    const notes = String((req.body as { notes?: unknown } | undefined)?.notes ?? '').trim();
+    if (!forceRequest(db, id, Date.now(), { skipReview: true, notes })) {
+      return reply.code(400).send({ error: 'Esta solicitud no se puede forzar en su estado actual.' });
+    }
+    appendLog(db, id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
+    wakeWorker?.();
+    return { request: requestJson(db, getRequest(db, id)!, true) };
   });
 
   app.post<{ Params: { slug: string } }>('/api/apps/:slug/download-link', async (req, reply) => {
@@ -1173,7 +1201,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const parts = [
       r.status === 'pending' ? pendingDecision(r) : '',
       r.status === 'review' ? reviewDecision(r) : '',
-      r.kind === 'change' && (r.status === 'failed' || r.status === 'discarded') ? forceDecision(r) : '',
+      isForceableRequest(r) ? forceDecision(r) : '',
       retryableCarry(r) ? retryDecision(r) : '',
       r.status === 'approved' || r.status === 'running'
         ? html`<p class="decision-wait">${r.status === 'running' ? 'Building now.' : 'Queued.'} This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>`
@@ -1232,7 +1260,13 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
           <span>Builds it again with the core, dependencies and Android permissions unlocked. It goes to main, for everyone, and publishes directly once the tests pass.</span></span>
         <span class="button danger">${ICONS.bolt}Force #${r.id}…</span></summary>
       <p>This runs Claude again and publishes to main as soon as the sandbox tests pass, with no review step. A revert undoes it.</p>
-      <form method="post" action="/admin/requests/${r.id}/force"><button class="danger">${ICONS.bolt}Force #${r.id}</button></form>
+      <form method="post" action="/admin/requests/${r.id}/force">
+        <div class="decision-field" style="margin-bottom:10px">
+          <label for="force-notes-${r.id}">Extra comments / clarifications (optional)</label>
+          <textarea id="force-notes-${r.id}" name="notes" rows="3" maxlength="600" placeholder="Add context or clarify how to handle Cerebro’s feedback…"></textarea>
+        </div>
+        <button class="danger">${ICONS.bolt}Force #${r.id}</button>
+      </form>
     </details>`;
   }
 
@@ -1545,8 +1579,9 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
   app.post<{ Params: { id: string } }>('/admin/requests/:id/force', async (req, reply) => {
     if (!isAdmin(req)) return reply.code(403).send('Forbidden');
     const id = Number(req.params.id);
-    if (forceRequest(db, id, Date.now(), { skipReview: true })) {
-      appendLog(db, id, FORCED_LOG_LINE);
+    const notes = String((req.body as { notes?: unknown } | undefined)?.notes ?? '').trim();
+    if (forceRequest(db, id, Date.now(), { skipReview: true, notes })) {
+      appendLog(db, id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
       wakeWorker?.();
     }
     return reply.redirect('/admin', 303);

@@ -473,14 +473,24 @@ export function decideRequest(db: Db, id: number, d: Decision): boolean {
   return res.changes === 1;
 }
 
-export function forceRequest(db: Db, id: number, now = Date.now(), opts?: { skipReview?: boolean }): boolean {
+export function forceRequest(
+  db: Db,
+  id: number,
+  now = Date.now(),
+  opts?: { skipReview?: boolean; notes?: string },
+): boolean {
+  const cleanNotes = (opts?.notes ?? '').trim().slice(0, 600);
+  const current = getRequest(db, id);
+  if (!current || current.kind !== 'change') return false;
+  if (!['failed', 'discarded', 'rejected'].includes(current.status)) return false;
+  const nextText = cleanNotes ? `${current.text}\n\nComentarios extra: ${cleanNotes}` : current.text;
   const res = db
     .prepare(
-      `UPDATE requests SET status = 'approved', forced = 1, review_ok = ?, review_patch = NULL, main_sha = NULL,
+      `UPDATE requests SET text = ?, status = 'approved', forced = 1, review_ok = ?, review_patch = NULL, main_sha = NULL,
          branch_sha = NULL, reason = NULL, decided_at = ?, started_at = NULL, finished_at = NULL
-       WHERE id = ? AND kind = 'change' AND status IN ('failed', 'discarded')`,
+       WHERE id = ? AND kind = 'change' AND status IN ('failed', 'discarded', 'rejected')`,
     )
-    .run(opts?.skipReview ? 1 : 0, now, id);
+    .run(nextText, opts?.skipReview ? 1 : 0, now, id);
   return res.changes === 1;
 }
 

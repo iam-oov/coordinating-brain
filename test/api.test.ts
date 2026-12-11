@@ -976,3 +976,70 @@ test('portal styles: the idea panel sticks on tall desktops only, and idea title
   assert.doesNotMatch(portal.replace(/@media[^{]*\{[^]*?\}\s*\}/g, ''), /position:sticky/);
   assert.match(portal, /\.timeline \.idea \{ margin:0; font-weight:500; color:var\(--fg\); \}/);
 });
+
+test('force with extra comments works in /admin and via mobile API (admin-only), including rejected requests', async () => {
+  const s = await setup();
+  const adminBearer = await bearer(s, ADMIN);
+  const userBearer = await bearer(s, OSVALDO);
+
+  // Create a request as admin and simulate a rejection with feedback
+  const created = await s.server.inject({
+    method: 'POST',
+    url: '/api/apps/demo/requests',
+    headers: adminBearer,
+    payload: { text: VALID },
+  });
+  const id = (created.json() as { request: { id: number } }).request.id;
+  s.db.prepare(`UPDATE requests SET status = 'rejected', reason = 'Falta indicar en qué pantalla va el botón.' WHERE id = ?`).run(id);
+
+  // Admin sees forceable=true on rejected/discarded/failed requests in mobile API
+  const adminList = (await s.server.inject({ method: 'GET', url: '/api/apps/demo/requests', headers: adminBearer })).json() as {
+    requests: Array<{ id: number; forceable: boolean }>;
+  };
+  assert.equal(adminList.requests[0].forceable, true);
+
+  // Non-admin is forbidden from forcing via mobile API
+  const denied = await s.server.inject({
+    method: 'POST',
+    url: `/api/apps/demo/requests/${id}/force`,
+    headers: userBearer,
+    payload: { notes: 'Intento sin permiso' },
+  });
+  assert.equal(denied.statusCode, 403);
+
+  // Admin web pane renders textarea for extra comments on rejected requests
+  const adminWeb = await webLogin(s, ADMIN, '/admin');
+  const pane = (await s.server.inject({ method: 'GET', url: `/admin?id=${id}`, headers: { cookie: adminWeb.cookie } })).body;
+  assert.match(pane, new RegExp(`action="/admin/requests/${id}/force"`));
+  assert.match(pane, /name="notes"/);
+
+  // Admin forces via mobile API with extra comments -> appends notes, unlocks core, skips review, wakes worker
+  const forcedApi = await s.server.inject({
+    method: 'POST',
+    url: `/api/apps/demo/requests/${id}/force`,
+    headers: adminBearer,
+    payload: { notes: 'Pon el botón arriba a la derecha en la pantalla de inicio.' },
+  });
+  assert.equal(forcedApi.statusCode, 200);
+  const updated = (forcedApi.json() as { request: { status: string; text: string; forceable: boolean } }).request;
+  assert.equal(updated.status, 'approved');
+  assert.equal(updated.forceable, false);
+  assert.match(updated.text, /Comentarios extra: Pon el botón arriba a la derecha en la pantalla de inicio\./);
+  const row = getRequest(s.db, id)!;
+  assert.equal(row.forced, true);
+  assert.equal(row.reviewOk, true);
+  assert.match(row.log, /Forzada por el admin/);
+
+  // Admin can also force via /admin form with URL-encoded notes
+  s.db.prepare(`UPDATE requests SET status = 'discarded', forced = 0, review_ok = 0 WHERE id = ?`).run(id);
+  const webForce = await s.server.inject({
+    method: 'POST',
+    url: `/admin/requests/${id}/force`,
+    headers: { cookie: adminWeb.cookie, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'notes=Mantener+el+estilo+Material+3',
+  });
+  assert.equal(webForce.statusCode, 303);
+  const row2 = getRequest(s.db, id)!;
+  assert.equal(row2.status, 'approved');
+  assert.match(row2.text, /Comentarios extra: Mantener el estilo Material 3/);
+});

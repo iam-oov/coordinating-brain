@@ -108,6 +108,10 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
           type: 'string',
           description: 'Optional short reason when rejecting.',
         },
+        notes: {
+          type: 'string',
+          description: 'Optional extra comments or clarifications from the admin to refine the request when using action="force".',
+        },
       },
       required: ['request_id', 'action'],
     },
@@ -150,7 +154,7 @@ function buildInstructions(params: {
     ...(params.isAdmin
       ? [
           'The user is an admin. If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, main.dart, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
-          'If a previous request was discarded or failed because it needed core access, explain why and offer to force it with decide_request(action="force") so it reruns with the core unlocked and publishes directly if tests pass.',
+          'If a previous request was discarded, rejected, or failed because it needed core access or clarification, explain why and offer to force it with decide_request(action="force", notes=...) so it incorporates any extra comments from the admin, unlocks the core, and publishes directly if tests pass.',
         ]
       : []),
     'Always use list_recent_requests instead of guessing statuses or versions.',
@@ -344,9 +348,10 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
       }
       if (action === 'force') {
         if (!isAdmin) return { ok: false, error: 'Only an admin can force requests with core unlocked.' };
-        const changed = forceRequest(db, target.id, Date.now(), { skipReview: true });
+        const notes = typeof tc.args.notes === 'string' ? tc.args.notes.trim() : '';
+        const changed = forceRequest(db, target.id, Date.now(), { skipReview: true, notes });
         if (changed) {
-          appendLog(db, target.id, FORCED_LOG_LINE);
+          appendLog(db, target.id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
           wakeWorker?.();
         }
         sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Forced #${target.id} (core unlocked)` : 'Could not force' });
