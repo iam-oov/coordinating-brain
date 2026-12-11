@@ -329,7 +329,13 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
 
     liveOpts.onEvent({
       type: 'tool_calls',
-      calls: [{ id: 'tc-2', name: 'decide_request', args: { request_id: submitRes.requestId, action: 'force' } }],
+      calls: [
+        {
+          id: 'tc-2',
+          name: 'decide_request',
+          args: { request_id: submitRes.requestId, action: 'force', notes: 'Usa un ícono de tortuga en la barra superior.' },
+        },
+      ],
     });
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(wakes, 2);
@@ -340,6 +346,7 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     const forcedRow = getRequest(db, submitRes.requestId)!;
     assert.equal(forcedRow.forced, true);
     assert.equal(forcedRow.reviewOk, true);
+    assert.match(forcedRow.text, /Comentarios extra: Usa un ícono de tortuga en la barra superior\./);
     assert.match(forcedRow.log, /Forzada por el admin/);
 
     // Hang up cleanly and verify transcript saved
