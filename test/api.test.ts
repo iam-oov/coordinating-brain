@@ -4,7 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import { buildServer } from '../src/server.ts';
-import { addBuild, createRequest, getRequest, getUser, listRequests, listUsers, saveReview, upsertApp } from '../src/store.ts';
+import { addBuild, createRequest, getRequest, getUser, listBuilds, listRequests, listUsers, saveReview, upsertApp } from '../src/store.ts';
 import { FORCED_LOG_LINE, RETRY_LOG_PREFIX, capitalizeFirst, fmtShort, fmtWhen, newestFirst, parseLog, plainText, richText, splitRuns, timeTag } from '../src/web/html.ts';
 import type { TimeFormat } from '../src/web/html.ts';
 import { JEEP_OBD2 } from '../src/apps.ts';
@@ -446,6 +446,31 @@ test('admin can retry a change that reached main but not the author branch; only
   await s.server.inject({ method: 'POST', url: `/admin/requests/${id}/retry-branch`, headers: { cookie: admin.cookie } });
   assert.equal(s.wakes(), 1);
   assert.equal(getRequest(s.db, id)!.log.match(/Reintento del paso/g)?.length, 1);
+});
+
+test('admin downloads the current APK of each branch, or any older build, from Builds', async () => {
+  const s = await setup();
+  publishBuild(s, 3, 'aaaaaaa', 'MAIN-3');
+  publishBuild(s, 5, 'ccccccc', 'MAIN-5');
+  publishBuild(s, 4, 'bbbbbbb', 'MINE-4', 'users/1');
+  const builds = listBuilds(s.db, 'demo', 10);
+  const id = (v: number) => builds.find((b) => b.versionCode === v)!.id;
+
+  const user = await webLogin(s, OSVALDO, '/admin');
+  assert.equal((await s.server.inject({ method: 'GET', url: `/admin/builds/${id(5)}/apk`, headers: { cookie: user.cookie } })).statusCode, 403);
+
+  const admin = await webLogin(s, ADMIN, '/admin');
+  const view = (await s.server.inject({ method: 'GET', url: '/admin?view=builds&app=demo', headers: { cookie: admin.cookie } })).body;
+  assert.match(view, new RegExp(`<a class="button" href="/admin/builds/${id(5)}/apk"><svg[^]*?</svg>Download v5</a>`));
+  assert.match(view, new RegExp(`<a class="button" href="/admin/builds/${id(4)}/apk"><svg[^]*?</svg>Download v4</a>`));
+  assert.match(view, new RegExp(`href="/admin/builds/${id(3)}/apk" aria-label="Download v3 APK"`));
+
+  const apk = await s.server.inject({ method: 'GET', url: `/admin/builds/${id(4)}/apk`, headers: { cookie: admin.cookie } });
+  assert.equal(apk.statusCode, 200);
+  assert.equal(apk.body, 'MINE-4');
+  assert.equal(apk.headers['content-type'], 'application/vnd.android.package-archive');
+  assert.equal(apk.headers['content-disposition'], 'attachment; filename="demo-users-1-v4.apk"');
+  assert.equal((await s.server.inject({ method: 'GET', url: '/admin/builds/999/apk', headers: { cookie: admin.cookie } })).statusCode, 404);
 });
 
 test('admin can sync a user branch with main from its APK card, once at a time; never main itself', async () => {
@@ -899,7 +924,7 @@ test('every date renders as a <time> with its UTC instant and the server text as
 
   const { cookie } = await webLogin(s, OSVALDO);
   const portal = (await s.server.inject({ method: 'GET', url: '/apks?app=demo', headers: { cookie } })).body;
-  has(portal, `Published <time datetime="${iso}" data-fmt="day">${fallback.day}</time>`);
+  has(portal, `Published <time datetime="${iso}" data-fmt="date">${fallback.date}</time>`);
   has(portal, `<span class="when"><time datetime="${iso}" data-fmt="day">${fallback.day}</time></span>`);
   assert.equal(portal.match(/querySelectorAll\('time\[data-fmt\]'\)/g)?.length, 1);
   // A date never breaks across lines, e.g. "Nov / 20, 2026" in the narrow history meta.
