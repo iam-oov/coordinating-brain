@@ -267,20 +267,36 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(receivedAudio.some((b) => b.equals(micSample)));
 
-    // Gemini emits 24kHz audio + transcripts + submit_request tool call
+    // Gemini emits 24kHz audio + transcripts; unconfirmed submit_request must be rejected first
+    assert.match(liveOpts.instructions, /NEVER call submit_request in the same turn/i);
     const ttsSample = Buffer.from([99, 88, 77, 66]);
     liveOpts.onEvent({ type: 'audio', pcm: ttsSample });
     liveOpts.onEvent({ type: 'transcript', role: 'user', text: 'Agrega un modo lento al tutor' });
     liveOpts.onEvent({
       type: 'tool_calls',
-      calls: [{ id: 'tc-1', name: 'submit_request', args: { text: 'Agrega un botón de modo lento al tutor' } }],
+      calls: [{ id: 'tc-0', name: 'submit_request', args: { text: 'Agrega un botón de modo lento al tutor', user_confirmed: false } }],
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(wakes, 0);
+    assert.equal(toolResults.length, 1);
+    const unconfirmedRes = toolResults[0][0].result as { ok: boolean; error: string };
+    assert.equal(unconfirmedRes.ok, false);
+    assert.match(unconfirmedRes.error, /Confirmation required/i);
+    assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 0);
+
+    // Once user confirms aloud, submit_request with user_confirmed=true submits and wakes worker
+    liveOpts.onEvent({ type: 'transcript', role: 'user', text: 'Sí, envíalo así' });
+    liveOpts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'tc-1', name: 'submit_request', args: { text: 'Agrega un botón de modo lento al tutor', user_confirmed: true } }],
     });
 
     await new Promise((r) => setTimeout(r, 80));
     assert.ok(binaryChunks.some((b) => b.equals(ttsSample)));
     assert.equal(wakes, 1);
-    assert.equal(toolResults.length, 1);
-    const submitRes = toolResults[0][0].result as { ok: boolean; requestId: number; status: string };
+    assert.equal(toolResults.length, 2);
+    const submitRes = toolResults[1][0].result as { ok: boolean; requestId: number; status: string };
     assert.equal(submitRes.ok, true);
     assert.equal(submitRes.status, 'approved');
 

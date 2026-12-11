@@ -45,16 +45,21 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   {
     name: 'submit_request',
     description:
-      'Submit a clear, concise feature request or bug fix for this app to Coordinating Brain once the user confirms what they want.',
+      'Submit a clear, concise feature request or bug fix for this app to Coordinating Brain ONLY AFTER you have summarized the exact change aloud to the user and the user explicitly confirmed it in a subsequent turn.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
-          description: 'Detailed, actionable description of the change or bug fix to implement.',
+          description: 'Clean, actionable description of the change or bug fix to implement (16-280 characters, plain text, no markdown).',
+        },
+        user_confirmed: {
+          type: 'boolean',
+          description:
+            'Must be true ONLY after you summarized the understood change aloud, asked the user to confirm, and the user explicitly replied yes.',
         },
       },
-      required: ['text'],
+      required: ['text', 'user_confirmed'],
     },
   },
   {
@@ -116,9 +121,12 @@ function buildInstructions(params: {
     'Speak naturally, concisely, and warmly in the same language the user speaks (Spanish by default unless they speak English).',
     'Keep each turn short (1-3 spoken sentences) — this is a phone call, never read markdown or bullet lists.',
     'When the user wants a change, feature, or bug fix:',
-    '1. Ask at most one brief clarifying question if anything is ambiguous.',
-    '2. Confirm the exact change in one sentence, then call submit_request with a clean actionable prompt.',
-    '3. Tell the user the resulting status (approved & building, held for review, or rejected with reason).',
+    '1. If anything is unclear or ambiguous, ask brief clarifying question(s) until you fully understand what they want.',
+    '2. Before calling submit_request, summarize in 1-2 short spoken sentences the exact change you understood and explicitly ask the user to confirm (for example: "Entonces quieres que..., ¿lo entendí bien y lo envío así?").',
+    '3. STOP speaking and wait for the user to reply. NEVER call submit_request in the same turn you ask for confirmation.',
+    '4. If the user corrects or adds details, re-summarize the updated change and ask for confirmation again.',
+    '5. Only after the user explicitly confirms ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request with user_confirmed=true and a clean 16-280 character prompt.',
+    '6. Tell the user the resulting status (approved & building, held for review, or rejected with reason).',
     'Always use list_recent_requests instead of guessing statuses or versions.',
     'Before calling any tool, say a few natural words like "Déjame enviarlo" or "Déjame revisar".',
     'When the user says goodbye or confirms everything is done, say a brief goodbye and call end_call.',
@@ -234,6 +242,13 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
     if (tc.name === 'submit_request') {
       const text = typeof tc.args.text === 'string' ? tc.args.text.trim() : '';
       if (!text) return { ok: false, error: 'Request text is required.' };
+      if (tc.args.user_confirmed !== true) {
+        return {
+          ok: false,
+          error:
+            'Confirmation required. Summarize the exact change aloud to the user, ask if you understood correctly, wait for their explicit confirmation, and only then call submit_request with user_confirmed=true.',
+        };
+      }
       const res = await submitRequest(userId, app.slug, text);
       if (!res.ok) {
         sendJson({ type: 'tool_event', name: 'submit_request', ok: false, summary: res.error });
