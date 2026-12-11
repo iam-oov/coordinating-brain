@@ -235,9 +235,19 @@ test('Admin config dashboard saves global & per-app settings and displays usage 
 
   const adminHtml = await server.inject({ method: 'GET', url: '/admin?view=settings', headers: { cookie: sessionCookie } });
   assert.equal(adminHtml.statusCode, 200);
-  assert.ok(adminHtml.body.includes('Config &amp; Usage'));
+  assert.ok(adminHtml.body.includes('<h2 id="usage-title">Usage</h2>'));
   assert.ok(adminHtml.body.includes('$1.60'));
   assert.ok(adminHtml.body.includes('$78.40'));
+  assert.equal(postGlobal.headers.location, '/admin?view=settings&saved=1#config');
+  assert.ok(!adminHtml.body.includes('Settings saved.'));
+  // The agent is a radio choice; the CSS hides the fields of the agent that is not checked.
+  assert.ok(adminHtml.body.includes('<input type="radio" name="agent" value="agy" checked>'));
+  assert.ok(adminHtml.body.includes('class="form-grid agent-fields claude-only"'));
+  assert.ok(adminHtml.body.includes('class="form-grid agent-fields agy-only"'));
+  assert.match(adminHtml.body, /\.settings-form:has\(input\[name=agent\]\[value=agy\]:checked\) \.claude-only \{ display:none; \}/);
+  const savedHtml = await server.inject({ method: 'GET', url: '/admin?view=settings&saved=1', headers: { cookie: sessionCookie } });
+  assert.ok(savedHtml.body.includes('Settings saved.'));
+  assert.ok(savedHtml.body.includes('Now: claude · claude-opus-5-5 · manual'));
 
   // Non-admin cannot modify config
   const denied = await server.inject({

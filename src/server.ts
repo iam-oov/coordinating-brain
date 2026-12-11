@@ -605,7 +605,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     return html`<div class="panel panel-version">
       <div class="row" style="justify-content:space-between; align-items:baseline">
         <h3>Your version ${b.versionCode}</h3>
-        <span class="when">Published ${timeTag(b.createdAt, 'day')}</span>
+        <span class="when">Published ${timeTag(b.createdAt, 'date')}</span>
       </div>
       <div class="whats-new">
         <p class="label">What's new</p>
@@ -898,7 +898,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     return page(title, html`${adminBar(shell)}<main class="admin-main">${body}</main>`, { bodyClass: 'admin', bare: true, refreshSec });
   }
 
-  app.get<{ Querystring: { app?: string; view?: string; box?: string; hist?: string; shown?: string; id?: string } }>(
+  app.get<{ Querystring: { app?: string; view?: string; box?: string; hist?: string; shown?: string; id?: string; saved?: string } }>(
     '/admin',
     async (req, reply) => {
       reply.type('text/html; charset=utf-8');
@@ -930,7 +930,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
       const shell: AdminShell = { view, appSlug, apps, favorites, pendingBy, needsCount: needs, settings, usage };
 
       if (view === 'builds') return adminPage('Builds · Admin · Cerebro', shell, adminBuildsView(current ? [current] : apps));
-      if (view === 'settings') return adminPage('Settings · Admin · Cerebro', shell, adminSettingsView(settings, usage, apps));
+      if (view === 'settings') return adminPage('Settings · Admin · Cerebro', shell, adminSettingsView(settings, usage, apps, req.query.saved === '1'));
 
       const box = pickBox(req.query, needs, building);
       const histFilter = HISTORY_FILTERS.find((f) => f.key === req.query.hist) ?? HISTORY_FILTERS[0];
@@ -1136,7 +1136,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const spent = requestUsage(db, r.id);
     if (spent.runs) facts.push(['Agent cost', `$${spent.costUsd.toFixed(2)} · ${spent.runs} ${spent.runs === 1 ? 'run' : 'runs'}`]);
     const build = r.status === 'built' ? buildForRequest(db, r.id) : null;
-    if (build) facts.push(['Build', `v${build.versionCode} · ${build.commitSha.slice(0, 7)}`]);
+    if (build) facts.push(['Build', html`v${build.versionCode} · ${build.commitSha.slice(0, 7)} · <a href="/admin/builds/${build.id}/apk">Download APK</a>`]);
     return html`<dl class="req-facts">${facts.map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>`;
   }
 
@@ -1269,10 +1269,17 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     return html`<div class="view">
       <div class="view-head">
         <h1>Builds</h1>
-        <p>The APKs each branch serves, newest first. The top one is what people download. A revert makes a new commit and a new APK; history is never rewritten.</p>
+        <p>Each branch serves its newest APK: that is the one people download. A revert makes a new commit and a new APK; history is never rewritten.</p>
       </div>
       ${apps.map(appBuilds)}
     </div>`;
+  }
+
+  function branchHead(a: App, branch: string, current: Build) {
+    return html`<header class="branch-head">
+      <div><h3 class="${branch === a.branch ? '' : 'user'}">${branch}</h3><span>${branch === a.branch ? 'Base for everyone' : 'Own features'}</span></div>
+      <a class="button" href="/admin/builds/${current.id}/apk">${ICONS.download}Download v${current.versionCode}</a>
+    </header>`;
   }
 
   function appBuilds(a: App) {
@@ -1284,7 +1291,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
       ${branches.length
         ? html`<div class="branch-grid">${branches.map(
             (branch) => html`<section class="branch-card">
-              <header><h3 class="${branch === a.branch ? '' : 'user'}">${branch}</h3><span>${branch === a.branch ? 'Base for everyone' : 'Own features'}</span></header>
+              ${branchHead(a, branch, byBranch.get(branch)![0])}
               ${isUserBranch(branch) ? syncBar(a, branch) : ''}
               <ol class="timeline ${branch === a.branch ? 'trunk-line' : ''}">${byBranch
                 .get(branch)!
@@ -1297,9 +1304,12 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
                       <p class="build-meta">v${b.versionCode} · ${b.commitSha.slice(0, 7)} · ${timeTag(b.createdAt, 'date')}
                         ${i === 0 ? html` <span class="pill-in">current</span>` : ''}</p>
                     </div>
-                    <form method="post" action="/admin/builds/${b.id}/revert"
-                      onsubmit="return confirm('Revert v${b.versionCode} on ${branch}? This makes a new commit and a new APK.')">
-                      <button class="secondary small">${ICONS.undo}Revert v${b.versionCode}</button></form>
+                    <div class="build-actions">
+                      ${i === 0 ? '' : html`<a class="button secondary small" href="/admin/builds/${b.id}/apk" aria-label="Download v${b.versionCode} APK">${ICONS.download}v${b.versionCode}</a>`}
+                      <form method="post" action="/admin/builds/${b.id}/revert"
+                        onsubmit="return confirm('Revert v${b.versionCode} on ${branch}? This makes a new commit and a new APK.')">
+                        <button class="secondary small">${ICONS.undo}Revert v${b.versionCode}</button></form>
+                    </div>
                   </li>`,
                 )}</ol>
             </section>`,
@@ -1312,6 +1322,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     settings: ReturnType<typeof getBrainSettings>,
     usage: ReturnType<typeof getUsageSummary>,
     apps: App[],
+    saved: boolean,
   ) {
     const pct =
       usage.monthlyBudgetUsd > 0 ? Math.min(100, Math.round((usage.monthCostUsd / usage.monthlyBudgetUsd) * 100)) : 0;
@@ -1340,7 +1351,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
 
       <section class="panel" aria-labelledby="usage-title">
         <div class="usage-head">
-          <h2 id="usage-title">Config &amp; Usage</h2>
+          <h2 id="usage-title">Usage</h2>
           <span class="muted">All-time: $${usage.totalCostUsd.toFixed(2)} in ${usage.totalRuns} runs</span>
         </div>
         <p class="usage-month"><strong>$${usage.monthCostUsd.toFixed(2)}</strong> spent this month in ${usage.monthRuns} ${usage.monthRuns === 1 ? 'run' : 'runs'}.
@@ -1351,70 +1362,106 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
           : ''}
       </section>
 
-      <section class="panel" id="config" aria-labelledby="config-title">
-        <h2 id="config-title">Agent and approval</h2>
-        <form method="post" action="/admin/config" class="form-grid">
-          <label>Coding agent
-            <select name="agent">
-              ${option('claude', 'Claude Code (claude)', settings.agent === 'claude')}
-              ${option('agy', 'Antigravity CLI (agy)', settings.agent === 'agy')}
-            </select>
-          </label>
-          <label>Approval mode
-            <select name="autoApprove">
-              ${option('1', 'Auto-approve (2-layer safety gate)', settings.autoApprove)}
-              ${option('0', 'Manual admin approval', !settings.autoApprove)}
-            </select>
-          </label>
-          <label>Monthly budget (USD)
-            <input name="monthlyBudgetUsd" type="number" step="5" min="0" value="${settings.monthlyBudgetUsd}">
-          </label>
-          <label>Claude model
-            <input name="claudeModel" list="claude-models" value="${settings.claudeModel}">
-            <datalist id="claude-models">${claudeModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
-          </label>
-          <label>Claude max USD per run
-            <input name="claudeMaxBudgetUsd" type="number" step="0.5" min="0.5" value="${settings.claudeMaxBudgetUsd}">
-          </label>
-          <label>Agy model
-            <input name="agyModel" list="agy-models" value="${settings.agyModel}">
-            <datalist id="agy-models">${agyModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
-          </label>
-          <label>Agy effort
-            <select name="agyEffort">${efforts.map((e) => option(e, e, settings.agyEffort === e))}</select>
-          </label>
-          <label>Ring on build ready
-            <select name="ringOnBuilt">
-              ${option('1', 'Ring call (FCM)', settings.ringOnBuilt)}
-              ${option('0', 'Silent notification', !settings.ringOnBuilt)}
-            </select>
-          </label>
-          <label>Ring on fail or review
-            <select name="ringOnReviewOrFail">
-              ${option('1', 'Ring call (FCM)', settings.ringOnReviewOrFail)}
-              ${option('0', 'Off', !settings.ringOnReviewOrFail)}
-            </select>
-          </label>
-          <label>Gemini Live model
-            <input name="geminiLiveModel" value="${settings.geminiLiveModel}">
-          </label>
-          <label>Gemini voice
-            <select name="geminiVoice">${geminiVoices.map((v) => option(v, v, settings.geminiVoice === v))}</select>
-          </label>
-          <p class="form-note">Voice calls ${config.voice.geminiApiKey ? 'on' : 'off'} · push ${push?.enabled ? 'on' : 'off'}</p>
-          <div class="form-actions"><button type="submit">Save global config</button></div>
-        </form>
-      </section>
+      <form method="post" action="/admin/config" class="settings-form" id="config">
+        ${saved ? html`<p class="notice" role="status">${ICONS.check}Settings saved.</p>` : ''}
+        <section class="panel settings-group" aria-labelledby="agent-title">
+          <div class="group-head">
+            <h2 id="agent-title">Coding agent</h2>
+            <p>Writes the code for every approved request.</p>
+          </div>
+          <fieldset class="choices">
+            <legend class="sr-only">Coding agent</legend>
+            <label class="choice"><input type="radio" name="agent" value="claude" ${settings.agent === 'claude' ? 'checked' : ''}>
+              <span><strong>Claude Code</strong><span>Anthropic models, with a spending cap on every run.</span></span></label>
+            <label class="choice"><input type="radio" name="agent" value="agy" ${settings.agent === 'agy' ? 'checked' : ''}>
+              <span><strong>Antigravity CLI</strong><span>Gemini or Claude models, with an effort level.</span></span></label>
+          </fieldset>
+          <div class="form-grid agent-fields claude-only">
+            <label>Model
+              <input name="claudeModel" list="claude-models" value="${settings.claudeModel}">
+              <datalist id="claude-models">${claudeModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+            </label>
+            <label>Max USD per run
+              <input name="claudeMaxBudgetUsd" type="number" step="0.5" min="0.5" value="${settings.claudeMaxBudgetUsd}">
+            </label>
+          </div>
+          <div class="form-grid agent-fields agy-only">
+            <label>Model
+              <input name="agyModel" list="agy-models" value="${settings.agyModel}">
+              <datalist id="agy-models">${agyModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+            </label>
+            <label>Effort
+              <select name="agyEffort">${efforts.map((e) => option(e, e, settings.agyEffort === e))}</select>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel settings-group" aria-labelledby="approval-title">
+          <div class="group-head">
+            <h2 id="approval-title">Approval</h2>
+            <p>Decides which requests wait for you in the inbox.</p>
+          </div>
+          <fieldset class="choices">
+            <legend class="sr-only">Approval mode</legend>
+            <label class="choice"><input type="radio" name="autoApprove" value="1" ${settings.autoApprove ? 'checked' : ''}>
+              <span><strong>Auto-approve</strong><span>A local check and a safety classifier approve safe requests. The rest wait for you.</span></span></label>
+            <label class="choice"><input type="radio" name="autoApprove" value="0" ${settings.autoApprove ? '' : 'checked'}>
+              <span><strong>Manual</strong><span>Every request waits for your approval.</span></span></label>
+          </fieldset>
+        </section>
+
+        <section class="panel settings-group" aria-labelledby="budget-title">
+          <div class="group-head">
+            <h2 id="budget-title">Monthly budget</h2>
+            <p>$${usage.monthCostUsd.toFixed(2)} spent so far this month.</p>
+          </div>
+          <div class="form-grid">
+            <label>Budget (USD)
+              <input name="monthlyBudgetUsd" type="number" step="5" min="0" value="${settings.monthlyBudgetUsd}">
+            </label>
+          </div>
+        </section>
+
+        <section class="panel settings-group" aria-labelledby="calls-title">
+          <div class="group-head">
+            <h2 id="calls-title">Calls and notifications</h2>
+            <p><span class="status ${config.voice.geminiApiKey ? 'built' : ''}">Voice calls ${config.voice.geminiApiKey ? 'on' : 'off'}</span>
+              <span class="status ${push?.enabled ? 'built' : ''}">Push ${push?.enabled ? 'on' : 'off'}</span></p>
+          </div>
+          <div class="form-grid">
+            <label>When a build is ready
+              <select name="ringOnBuilt">
+                ${option('1', 'Ring call (FCM)', settings.ringOnBuilt)}
+                ${option('0', 'Silent notification', !settings.ringOnBuilt)}
+              </select>
+            </label>
+            <label>When a build fails or waits for review
+              <select name="ringOnReviewOrFail">
+                ${option('1', 'Ring call (FCM)', settings.ringOnReviewOrFail)}
+                ${option('0', 'Off', !settings.ringOnReviewOrFail)}
+              </select>
+            </label>
+            <label>Gemini Live model
+              <input name="geminiLiveModel" value="${settings.geminiLiveModel}">
+            </label>
+            <label>Gemini voice
+              <select name="geminiVoice">${geminiVoices.map((v) => option(v, v, settings.geminiVoice === v))}</select>
+            </label>
+          </div>
+        </section>
+
+        <div class="settings-save"><button type="submit">${ICONS.check}Save settings</button></div>
+      </form>
 
       ${apps.length
         ? html`<section class="panel" aria-labelledby="overrides-title">
             <h2 id="overrides-title">Per-app overrides</h2>
-            <p class="muted">Empty fields inherit the global config above.</p>
+            <p class="muted">Use a different agent, model or approval mode for one app. Empty fields inherit the settings above.</p>
             <div class="overrides">${apps.map((a) => {
               const ov = getAppSettingsOverride(db, a.slug);
               const eff = resolveAppSettings(db, config, a.slug);
               return html`<form method="post" action="/admin/apps/${encodeURIComponent(a.slug)}/config" class="ov-row">
-                <strong class="ov-app"><span class="app-icon">${appPage(a.slug)?.icon ?? ICONS.apps}</span>${a.name}</strong>
+                <div class="ov-app"><span class="app-icon">${appPage(a.slug)?.icon ?? ICONS.apps}</span><span><strong>${a.name}</strong><span class="ov-now">Now: ${eff.agent} · ${eff.agent === 'agy' ? eff.agyModel : eff.claudeModel} · ${eff.autoApprove ? 'auto-approve' : 'manual'}</span></span></div>
                 <label>Agent
                   <select name="agent">
                     ${option('', `Inherit (${settings.agent})`, !ov.agent)}
@@ -1467,7 +1514,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
       geminiLiveModel: typeof body.geminiLiveModel === 'string' ? body.geminiLiveModel : undefined,
       geminiVoice: typeof body.geminiVoice === 'string' ? body.geminiVoice : undefined,
     });
-    return reply.redirect('/admin?view=settings#config', 303);
+    return reply.redirect('/admin?view=settings&saved=1#config', 303);
   });
 
   app.post<{ Params: { slug: string } }>('/admin/apps/:slug/config', async (req, reply) => {
@@ -1477,7 +1524,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
     const autoApprove = body.autoApprove === '1' ? true : body.autoApprove === '0' ? false : null;
     saveAppSettingsOverride(db, req.params.slug, { agent, model, autoApprove });
-    return reply.redirect('/admin?view=settings#config', 303);
+    return reply.redirect('/admin?view=settings&saved=1#config', 303);
   });
 
   app.post<{ Params: { id: string } }>('/admin/requests/:id/approve', async (req, reply) => {
@@ -1532,6 +1579,18 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
     const branch = String((req.body as { branch?: unknown } | undefined)?.branch ?? '');
     if (queueBranchSync(db, req.params.slug, branch)) wakeWorker?.();
     return reply.redirect('/admin', 303);
+  });
+
+  app.get<{ Params: { id: string } }>('/admin/builds/:id/apk', async (req, reply) => {
+    if (!isAdmin(req)) return reply.code(403).send('Forbidden');
+    const b = getBuild(db, Number(req.params.id));
+    const file = b ? path.join(config.apksDir, b.appSlug, b.apkFile) : '';
+    if (!b || !fs.existsSync(file)) return reply.code(404).send('The APK file of this build is not on the server.');
+    reply
+      .type('application/vnd.android.package-archive')
+      .header('content-disposition', `attachment; filename="${b.appSlug}-${b.branch.replaceAll('/', '-')}-v${b.versionCode}.apk"`)
+      .header('cache-control', 'no-store');
+    return reply.send(fs.createReadStream(file));
   });
 
   app.post<{ Params: { id: string } }>('/admin/builds/:id/revert', async (req, reply) => {
