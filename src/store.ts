@@ -329,6 +329,8 @@ export interface InitialRequestDecision {
   status?: 'pending' | 'approved' | 'rejected';
   reason?: string | null;
   extraFlags?: string[];
+  forced?: boolean;
+  reviewOk?: boolean;
 }
 
 export function createRequest(
@@ -352,10 +354,12 @@ export function createRequest(
   const reason = decision?.reason ?? null;
   const decidedAt = status === 'pending' ? null : now;
   const finishedAt = status === 'rejected' ? now : null;
+  const forced = decision?.forced ? 1 : 0;
+  const reviewOk = decision?.reviewOk ? 1 : 0;
   const res = db
     .prepare(
-      `INSERT INTO requests (app_slug, user_id, text, flags, branch, status, reason, created_at, decided_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO requests (app_slug, user_id, text, flags, branch, status, reason, forced, review_ok, created_at, decided_at, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       appSlug,
@@ -365,6 +369,8 @@ export function createRequest(
       userBranch(uid),
       status,
       reason,
+      forced,
+      reviewOk,
       now,
       decidedAt,
       finishedAt,
@@ -467,14 +473,14 @@ export function decideRequest(db: Db, id: number, d: Decision): boolean {
   return res.changes === 1;
 }
 
-export function forceRequest(db: Db, id: number, now = Date.now()): boolean {
+export function forceRequest(db: Db, id: number, now = Date.now(), opts?: { skipReview?: boolean }): boolean {
   const res = db
     .prepare(
-      `UPDATE requests SET status = 'approved', forced = 1, review_ok = 0, review_patch = NULL, main_sha = NULL,
+      `UPDATE requests SET status = 'approved', forced = 1, review_ok = ?, review_patch = NULL, main_sha = NULL,
          branch_sha = NULL, reason = NULL, decided_at = ?, started_at = NULL, finished_at = NULL
        WHERE id = ? AND kind = 'change' AND status IN ('failed', 'discarded')`,
     )
-    .run(now, id);
+    .run(opts?.skipReview ? 1 : 0, now, id);
   return res.changes === 1;
 }
 

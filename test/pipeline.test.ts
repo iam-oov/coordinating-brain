@@ -651,3 +651,48 @@ test('forced: edits to pubspec.lock are dropped before the gate instead of faili
   assert.equal(runner.calls.length, 1);
   assert.doesNotMatch(r.reviewPatch ?? '', /pubspec\.lock/);
 });
+
+test('discarded request notifies push, and skipReview force unlocks core and publishes directly to main + user branch', async () => {
+  const s = setup('Cambiar el texto del botón del buzón en el core', ADMIN_EMAIL);
+  const events: Array<{ event: string; reason: string }> = [];
+  const fakePush = {
+    enabled: true,
+    clientConfig: () => null,
+    async notifyRequestEvent(input: { event: string; reason: string }) {
+      events.push({ event: input.event, reason: input.reason });
+      return { sent: 1 };
+    },
+  };
+
+  // First attempt is refused by AI for touching core -> discarded AND push is notified
+  await processRequest(
+    { db: s.db, config: s.config, runner: new FakeRunner([() => ({ refused: 'Toca el núcleo.', summary: '' })]), sandbox: new DirectSandbox(), push: fakePush },
+    s.req,
+  );
+  const discarded = getRequest(s.db, s.req.id)!;
+  assert.equal(discarded.status, 'discarded');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, 'discarded');
+  assert.match(events[0].reason, /Toca el núcleo/);
+
+  // Admin forces with skipReview -> core is unlocked and publishes directly without stopping in review
+  assert.ok(forceRequest(s.db, s.req.id, Date.now(), { skipReview: true }));
+  const claimed = claimNextApproved(s.db)!;
+  assert.equal(claimed.forced, true);
+  assert.equal(claimed.reviewOk, true);
+  await processRequest(
+    {
+      db: s.db,
+      config: s.config,
+      runner: new FakeRunner([writes({ 'lib/core/auth.dart': 'const signIn = true;\nconst label = "ok";\n' }, 'Actualicé el botón del buzón.')]),
+      sandbox: new DirectSandbox(),
+      push: fakePush,
+    },
+    claimed,
+  );
+  const built = getRequest(s.db, s.req.id)!;
+  assert.equal(built.status, 'built', built.log);
+  assert.equal(events[1].event, 'built');
+  assert.match(sh(s.remote, 'git', 'show', 'main:lib/core/auth.dart'), /label = "ok"/);
+  assert.match(sh(s.remote, 'git', 'show', 'users/1:lib/core/auth.dart'), /label = "ok"/);
+});

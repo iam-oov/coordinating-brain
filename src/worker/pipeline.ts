@@ -107,12 +107,12 @@ export async function processRequest(deps: PipelineDeps, req: Request): Promise<
     const finalStatus = stop?.status ?? 'failed';
     log(`Terminado sin publicar: ${reason}`);
     finishRequest(db, req.id, finalStatus, reason.slice(0, 1000));
-    if (finalStatus === 'failed') {
+    if (finalStatus === 'failed' || finalStatus === 'discarded') {
       await deps.push?.notifyRequestEvent({
         userId: req.userId,
         appSlug: req.appSlug,
         requestId: req.id,
-        event: 'failed',
+        event: finalStatus,
         reason: reason.slice(0, 220),
       });
     }
@@ -163,7 +163,7 @@ async function implementOn(job: Job, branch: string): Promise<{ summary: string;
     await bumpVersion(deps.db, app, dir, log);
     const check = await verify(job);
     if (!check.ok) throw new Stop('failed', 'El código revertido no pasó la verificación.');
-  } else if (req.forced) {
+  } else if (req.forced && req.reviewPatch) {
     summary = req.reason || 'Cambio forzado por el admin.';
     await applyReviewedPatch(job);
     await bumpVersion(deps.db, app, dir, log);

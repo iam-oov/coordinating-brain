@@ -20,6 +20,7 @@ import {
   upsertApp,
   upsertPushToken,
 } from '../src/store.ts';
+import { isClosingFarewell, runVoiceCallSession } from '../src/voice/callSession.ts';
 import type { GeminiLiveConnectOptions, GeminiLiveSession } from '../src/voice/geminiLive.ts';
 import { buildGeminiSetupMessage, parseGeminiLiveMessage } from '../src/voice/geminiLive.ts';
 import { ADMIN_EMAIL, fakeGoogle, tempDir, testSetup } from './helpers.ts';
@@ -285,11 +286,17 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.match(unconfirmedRes.error, /Confirmation required/i);
     assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 0);
 
-    // Once user confirms aloud, submit_request with user_confirmed=true submits and wakes worker
-    liveOpts.onEvent({ type: 'transcript', role: 'user', text: 'Sí, envíalo así' });
+    // Once user confirms aloud with allow_core=true (admin), submit_request unlocks core and skips review
+    liveOpts.onEvent({ type: 'transcript', role: 'user', text: 'Sí, envíalo y autorizo tocar el core' });
     liveOpts.onEvent({
       type: 'tool_calls',
-      calls: [{ id: 'tc-1', name: 'submit_request', args: { text: 'Agrega un botón de modo lento al tutor', user_confirmed: true } }],
+      calls: [
+        {
+          id: 'tc-1',
+          name: 'submit_request',
+          args: { text: 'Agrega un botón de modo lento al tutor', user_confirmed: true, allow_core: true },
+        },
+      ],
     });
 
     await new Promise((r) => setTimeout(r, 80));
@@ -300,9 +307,40 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.equal(submitRes.ok, true);
     assert.equal(submitRes.status, 'approved');
 
-    // Verify request persisted in DB
+    // Verify request persisted in DB with core unlocked + skipReview
     const reqRow = getRequest(db, submitRes.requestId);
     assert.equal(reqRow?.text, 'Agrega un botón de modo lento al tutor');
+    assert.equal(reqRow?.forced, true);
+    assert.equal(reqRow?.reviewOk, true);
+
+    // Simulate a discarded request and verify admin can force it directly via voice decide_request(action='force')
+    db.prepare(`UPDATE requests SET status = 'discarded', forced = 0, review_ok = 0, reason = 'Toca el núcleo.' WHERE id = ?`).run(
+      submitRes.requestId,
+    );
+    const discardedRing = await push.notifyRequestEvent({
+      userId: reqRow!.userId,
+      appSlug: 'talkbuddy',
+      requestId: submitRes.requestId,
+      event: 'discarded',
+      reason: 'Toca el núcleo.',
+    });
+    assert.equal(discardedRing.sent, 1);
+    assert.ok(discardedRing.callId);
+
+    liveOpts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'tc-2', name: 'decide_request', args: { request_id: submitRes.requestId, action: 'force' } }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(wakes, 2);
+    assert.equal(toolResults.length, 3);
+    const forceRes = toolResults[2][0].result as { ok: boolean; status: string };
+    assert.equal(forceRes.ok, true);
+    assert.equal(forceRes.status, 'approved');
+    const forcedRow = getRequest(db, submitRes.requestId)!;
+    assert.equal(forcedRow.forced, true);
+    assert.equal(forcedRow.reviewOk, true);
+    assert.match(forcedRow.log, /Forzada por el admin/);
 
     // Hang up cleanly and verify transcript saved
     const closed = new Promise<void>((resolve) => {
@@ -338,5 +376,83 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.equal(listRequests(db, { userId: reqRow!.userId!, appSlug: 'talkbuddy' }).length, 1);
   } finally {
     await server.close();
+  }
+});
+
+test('voice session auto-hangs up cleanly when agent concludes with a farewell without calling end_call', async () => {
+  // Unit assertions for closing farewell detection
+  assert.equal(isClosingFarewell('Perfecto, ya quedó enviado. ¡Hasta luego!'), true);
+  assert.equal(isClosingFarewell('Listo, nos vemos pronto.'), true);
+  assert.equal(isClosingFarewell('All set, goodbye!'), true);
+  assert.equal(isClosingFarewell('Ya quedó enviado, ¿necesitas algo más antes de despedirnos?'), false);
+  assert.equal(isClosingFarewell('Entendido, voy a agregar un botón azul.'), false);
+
+  const { config, db } = testSetup();
+  const voiceConfig = { ...config, voice: { ...config.voice, geminiApiKey: 'fake-key' } };
+  upsertApp(db, TALK_BUDDY);
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+
+  let liveOpts: GeminiLiveConnectOptions | null = null;
+  let geminiClosed = false;
+  const fakeConnector = async (opts: GeminiLiveConnectOptions): Promise<GeminiLiveSession> => {
+    liveOpts = opts;
+    return {
+      sendAudio() {},
+      sendText() {},
+      sendToolResults() {},
+      close() {
+        geminiClosed = true;
+      },
+    };
+  };
+
+  wss.on('connection', (ws) => {
+    void runVoiceCallSession(ws, {
+      db,
+      config: voiceConfig,
+      app: TALK_BUDDY,
+      userId: 1,
+      isAdmin: true,
+      submitRequest: async () => ({ ok: false, error: 'unused' }),
+      connector: fakeConnector,
+      farewellHangupDelayMs: 40,
+    });
+  });
+
+  // Ensure user 1 exists for voice_calls FK
+  db.prepare(`INSERT INTO users (id, name, email, created_at) VALUES (1, 'Osvaldo', ?, ?)`).run(ADMIN_EMAIL, Date.now());
+
+  try {
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const addr = wss.address();
+    assert.ok(addr && typeof addr === 'object');
+    const client = new WebSocket(`ws://127.0.0.1:${addr.port}`);
+    const events: Array<Record<string, unknown>> = [];
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      client.on('error', reject);
+      client.on('message', (data) => {
+        const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+        events.push(parsed);
+        if (parsed.type === 'ready') resolve();
+      });
+    });
+    const closedPromise = new Promise<void>((resolve) => client.once('close', () => resolve()));
+
+    await readyPromise;
+    assert.ok(liveOpts);
+    const opts = liveOpts as GeminiLiveConnectOptions;
+
+    // Agent speaks a closing farewell and finishes turn without invoking end_call
+    opts.onEvent({ type: 'transcript', role: 'agent', text: 'Listo, ya quedó enviado.' });
+    opts.onEvent({ type: 'transcript', role: 'agent', text: '¡Hasta luego!' });
+    opts.onEvent({ type: 'turn_complete' });
+
+    await closedPromise;
+    assert.equal(geminiClosed, true);
+    const endedEv = events.find((e) => e.type === 'ended') as { reason?: string } | undefined;
+    assert.equal(endedEv?.reason, 'farewell');
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
   }
 });
