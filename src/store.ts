@@ -900,6 +900,13 @@ export function getUsageSummary(db: Db, config: Config, now = Date.now()): Usage
   };
 }
 
+export function requestUsage(db: Db, requestId: number): { runs: number; costUsd: number } {
+  const row = db
+    .prepare('SELECT COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost FROM usage_runs WHERE request_id = ?')
+    .get(requestId) as { runs: number; cost: number };
+  return { runs: row.runs ?? 0, costUsd: Number(row.cost ?? 0) };
+}
+
 export interface DevicePushToken {
   id: number;
   userId: number;

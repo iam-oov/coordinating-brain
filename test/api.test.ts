@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 import { buildServer } from '../src/server.ts';
 import { addBuild, createRequest, getRequest, getUser, listRequests, listUsers, saveReview, upsertApp } from '../src/store.ts';
-import { FORCED_LOG_LINE, RETRY_LOG_PREFIX, capitalizeFirst, fmtWhen, newestFirst, parseLog, plainText, richText, splitRuns, timeTag } from '../src/web/html.ts';
+import { FORCED_LOG_LINE, RETRY_LOG_PREFIX, capitalizeFirst, fmtShort, fmtWhen, newestFirst, parseLog, plainText, richText, splitRuns, timeTag } from '../src/web/html.ts';
 import type { TimeFormat } from '../src/web/html.ts';
 import { JEEP_OBD2 } from '../src/apps.ts';
 import type { App } from '../src/store.ts';
@@ -226,8 +226,8 @@ test('admin: only ADMIN_EMAILS get in; approving wakes the worker; rejecting wor
   const adminPortal = await s.server.inject({ method: 'GET', url: '/apks', headers: { cookie: admin.cookie } });
   assert.match(adminPortal.body, /href="\/admin"/);
   const panel = await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } });
-  assert.match(panel.body, /Pending approval \(1\)/);
-  assert.match(panel.body, /Agregar un botón para compartir/);
+  assert.match(panel.body, /Needs you<span class="count">1<\/span>/);
+  assert.match(panel.body, /<h1 class="pane-title">Agregar un botón para compartir/);
   await s.server.inject({ method: 'POST', url: `/admin/requests/${id}/approve`, headers: { cookie: admin.cookie } });
   assert.equal(getRequest(s.db, id)?.status, 'approved');
   assert.equal(s.wakes(), 1);
@@ -389,7 +389,7 @@ test('admin can force a discarded request, then publish or discard it after read
   assert.equal(forced.status, 'approved');
   assert.equal(forced.forced, true);
   assert.match(forced.log, /Forzada por el admin/);
-  const withLog = (await s.server.inject({ method: 'GET', url: '/admin?hist=all', headers: { cookie: admin.cookie } })).body;
+  const withLog = (await s.server.inject({ method: 'GET', url: `/admin?id=${id}`, headers: { cookie: admin.cookie } })).body;
   assert.match(withLog, /<summary><svg[^]*?<\/svg>Log<\/summary>/);
   assert.match(withLog, /data-log="[^"]*Forzada por el admin/);
   assert.match(withLog, /<div class="log-bar">\s*<span>\d+ steps?, last at /);
@@ -398,7 +398,8 @@ test('admin can force a discarded request, then publish or discard it after read
 
   saveReview(s.db, id, '+<script>alert(1)</script>\n', 'Agregué el micrófono.');
   const panel = await get();
-  assert.match(panel, /To review \(1\)/);
+  assert.match(panel, /Needs you<span class="count">1<\/span>/);
+  assert.match(panel, /<span class="status review">To review<\/span>/);
   assert.match(panel, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(panel, /<script>alert/);
   await s.server.inject({ method: 'POST', url: `/admin/requests/${id}/publish`, headers: { cookie: admin.cookie } });
@@ -425,10 +426,11 @@ test('admin can retry a change that reached main but not the author branch; only
   assert.equal(getRequest(s.db, id)!.status, 'built');
 
   const admin = await webLogin(s, ADMIN, '/admin');
-  const panel = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
+  const panel = (await s.server.inject({ method: 'GET', url: `/admin?id=${id}`, headers: { cookie: admin.cookie } })).body;
   assert.match(panel, new RegExp(`<form method="post" action="/admin/requests/${id}/retry-branch"><button class="secondary"><svg[^]*?</svg>Retry on ${branch}</button></form>`));
   assert.match(panel, new RegExp(`<div class="decision">\\s*<div class="decision-text">\\s*<strong>Reached main but not ${branch}\\.</strong>`));
-  assert.doesNotMatch(panel, new RegExp(`/admin/requests/${done}/retry-branch`));
+  const finished = (await s.server.inject({ method: 'GET', url: `/admin?id=${done}`, headers: { cookie: admin.cookie } })).body;
+  assert.doesNotMatch(finished, /retry-branch/);
 
   const retried = await s.server.inject({ method: 'POST', url: `/admin/requests/${id}/retry-branch`, headers: { cookie: admin.cookie } });
   assert.equal(retried.statusCode, 303);
@@ -459,7 +461,7 @@ test('admin can sync a user branch with main from its APK card, once at a time; 
   assert.equal(syncs().length, 0);
 
   const admin = await webLogin(s, ADMIN, '/admin');
-  const panel = (await s.server.inject({ method: 'GET', url: '/admin?app=demo', headers: { cookie: admin.cookie } })).body;
+  const panel = (await s.server.inject({ method: 'GET', url: '/admin?view=builds&app=demo', headers: { cookie: admin.cookie } })).body;
   const forms = [...panel.matchAll(/<form method="post" action="\/admin\/apps\/demo\/sync"><input type="hidden" name="branch" value="([^"]+)">/g)].map((m) => m[1]);
   assert.deepEqual(forms, ['users/1']);
   assert.match(panel, /<button class="secondary"><svg[^]*?<\/svg>Sync with main<\/button>/);
@@ -556,7 +558,7 @@ test('admin: risky requests make rejecting the primary action; forcing takes two
 
   s.db.prepare(`UPDATE requests SET status = 'discarded' WHERE id = ?`).run(id);
   const history = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
-  assert.match(history, /<details class="confirm"><summary><svg[^]*?<\/svg>Force…<\/summary>/);
+  assert.match(history, new RegExp(`<details class="confirm force"><summary>\\s*<span class="decision-text"><strong>Force #${id}\\?</strong>[^]*?</svg>Force #${id}…</span></summary>`));
   assert.match(history, new RegExp(`Force #${id}</button>`));
 });
 
@@ -602,19 +604,32 @@ test('ideas are paged and filtered so a year of them stays short', async () => {
   assert.equal([...built.matchAll(/Idea number \d/g)].length, 4);
 });
 
-test('admin: filter by app, history starts collapsed and is paged; favicon and logo go home', async () => {
+test('admin: filter by app, finished requests are filtered and paged; favicon and logo go home', async () => {
   const s = await setup();
   await s.server.inject({ method: 'POST', url: '/api/apps/demo/requests', headers: await bearer(s, OSVALDO, 'demo'), payload: { text: VALID } });
   await s.server.inject({ method: 'POST', url: '/api/apps/ingles/requests', headers: await bearer(s, ANA, 'ingles'), payload: { text: VALID } });
   const admin = await webLogin(s, ADMIN, '/admin');
   const all = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
-  assert.match(all, /Pending approval \(2\)/);
-  assert.match(all, /<details class="card fold"  id="history">/);
+  assert.match(all, /aria-current="true">Needs you<span class="count">2<\/span>/);
+  assert.equal(all.match(/class="req-row"/g)?.length, 2);
   assert.match(all, /<a class="brand" href="\/apks">/);
   const demo = (await s.server.inject({ method: 'GET', url: '/admin?app=demo', headers: { cookie: admin.cookie } })).body;
-  assert.match(demo, /Pending approval \(1\)/);
-  const hist = (await s.server.inject({ method: 'GET', url: '/admin?hist=failed', headers: { cookie: admin.cookie } })).body;
-  assert.match(hist, /<details class="card fold" open id="history">/);
+  assert.match(demo, /Needs you<span class="count">1<\/span>/);
+  assert.equal(demo.match(/class="req-row"/g)?.length, 1);
+
+  for (let i = 0; i < 12; i++) {
+    s.db
+      .prepare(`INSERT INTO requests (app_slug, user_id, text, status, branch, created_at) VALUES ('demo', 1, ?, ?, 'users/1', ?)`)
+      .run(`Finished idea ${i} for the demo app`, i % 3 ? 'built' : 'failed', i);
+  }
+  const done = (await s.server.inject({ method: 'GET', url: '/admin?box=done', headers: { cookie: admin.cookie } })).body;
+  assert.equal(done.match(/class="req-row"/g)?.length, 10);
+  assert.match(done, /Showing 10 of 12/);
+  assert.match(done, /href="\/admin\?box=done&amp;shown=20"/);
+  const failed = (await s.server.inject({ method: 'GET', url: '/admin?hist=failed', headers: { cookie: admin.cookie } })).body;
+  assert.match(failed, /aria-current="true">Done<\/a>/);
+  assert.match(failed, /aria-current="true">Failed<\/a>/);
+  assert.equal(failed.match(/class="req-row"/g)?.length, 4);
 
   const icon = await s.server.inject({ method: 'GET', url: '/favicon.svg' });
   assert.equal(icon.headers['content-type'], 'image/svg+xml');
@@ -791,7 +806,7 @@ test('the app API sends AI summaries as plain text while the stored reason and t
   assert.match(portal, /Agregué <code>speech_to_text<\/code> en <code>pubspec\.yaml<\/code>/);
 });
 
-test('long AI summaries are clamped with a no-JS Show more toggle in the portal and the admin', async () => {
+test('long AI summaries are clamped with a no-JS Show more toggle in the portal; the admin pane shows them whole', async () => {
   const s = await setup();
   await login(s, OSVALDO, 'demo');
   const long = insertIdea(s, { text: 'Ordenar los dispositivos por señal', status: 'built', reason: AI_SUMMARY, finishedAt: 1 });
@@ -809,10 +824,10 @@ test('long AI summaries are clamped with a no-JS Show more toggle in the portal 
   assert.match(portal, /<div class="note"><p class="note-text">Ahora se ve la versión abajo\.<\/p><\/div>/);
 
   const admin = await webLogin(s, ADMIN, '/admin');
-  const history = (await s.server.inject({ method: 'GET', url: '/admin?hist=all', headers: { cookie: admin.cookie } })).body;
-  assert.match(history, /<div class="note clamp"><p class="note-text">Qué corregí:<br>/);
+  const history = (await s.server.inject({ method: 'GET', url: `/admin?id=${long}`, headers: { cookie: admin.cookie } })).body;
+  assert.match(history, /<section class="ai-note"><h2>What the AI says<\/h2><p class="note-text">Qué corregí:<br>/);
   assert.match(history, /<code>test\/devices_test\.dart<\/code>/);
-  assert.doesNotMatch(history, /\*\*/);
+  assert.doesNotMatch(history, /\*\*|class="note clamp"/);
 });
 
 test('a built idea that only reached main shows "In the base version"; amber stays for your own version', async () => {
@@ -832,11 +847,14 @@ test('a built idea that only reached main shows "In the base version"; amber sta
   assert.match(portal, /aria-current="false">Published<\/a>/);
 });
 
-test('admin history rows show when they finished: the time for today, the day otherwise', async () => {
+test('admin inbox rows show when they finished: the time for today, the day otherwise', async () => {
   const now = new Date(2026, 10, 20, 15, 30).getTime();
   assert.match(fmtWhen(new Date(2026, 10, 20, 9, 5).getTime(), now), /^Nov 20, 2026, 9:05\sAM$/);
   assert.equal(fmtWhen(new Date(2026, 10, 19, 23, 59).getTime(), now), 'Nov 19, 2026');
   assert.equal(fmtWhen(null, now), '');
+  assert.match(fmtShort(new Date(2026, 10, 20, 9, 5).getTime(), now), /^9:05\sAM$/);
+  assert.equal(fmtShort(new Date(2026, 10, 19, 23, 59).getTime(), now), 'Nov 19, 2026');
+  assert.equal(fmtShort(null, now), '');
 
   const s = await setup();
   await login(s, OSVALDO, 'demo');
@@ -844,7 +862,7 @@ test('admin history rows show when they finished: the time for today, the day ot
   insertIdea(s, { text: 'Idea finished in January', status: 'built', finishedAt });
   const admin = await webLogin(s, ADMIN, '/admin');
   const history = (await s.server.inject({ method: 'GET', url: '/admin?hist=all', headers: { cookie: admin.cookie } })).body;
-  assert.match(history, /by osvaldo\s*· <time datetime="2026-01-15T12:00:00\.000Z" data-fmt="when">Jan 15, 2026<\/time><\/span>/);
+  assert.match(history, /<span class="req-when"><time datetime="2026-01-15T12:00:00\.000Z" data-fmt="short">Jan 15, 2026<\/time><\/span>/);
 });
 
 test('every date renders as a <time> with its UTC instant and the server text as the no-JS fallback', async () => {
@@ -857,6 +875,7 @@ test('every date renders as a <time> with its UTC instant and the server text as
     day: new Date(at).toLocaleDateString('en-US', { dateStyle: 'medium' }),
     date: new Date(at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }),
     when: fmtWhen(at),
+    short: fmtShort(at),
     time: timeOf(at),
     clock: clockOf(at),
   };
@@ -887,14 +906,15 @@ test('every date renders as a <time> with its UTC instant and the server text as
   assert.match(portal, /time\[data-fmt\] \{ white-space:nowrap; \}/);
 
   const admin = await webLogin(s, ADMIN, '/admin');
-  const queue = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
-  has(queue, `by osvaldo, <time datetime="${iso}" data-fmt="date">${fallback.date}</time></span>`);
+  const pending = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
+  has(pending, `<dt>Requested</dt><dd><time datetime="${iso}" data-fmt="date">${fallback.date}</time></dd>`);
+  const queue = (await s.server.inject({ method: 'GET', url: `/admin?id=${running}`, headers: { cookie: admin.cookie } })).body;
   has(queue, `<time datetime="2026-11-21T04:46:30.500Z" data-fmt="clock">${clockOf(lastStep)}</time>`);
   has(queue, `, last at <time datetime="2026-11-21T04:46:30.500Z" data-fmt="time">${timeOf(lastStep)}</time></span>`);
   has(queue, `Run 1, started at <time datetime="2026-11-21T03:10:05.000Z" data-fmt="time">${timeOf(firstRun)}</time></p>`);
   assert.equal(queue.match(/querySelectorAll\('time\[data-fmt\]'\)/g)?.length, 1);
 
-  const builds = (await s.server.inject({ method: 'GET', url: '/admin?app=demo', headers: { cookie: admin.cookie } })).body;
+  const builds = (await s.server.inject({ method: 'GET', url: '/admin?view=builds&app=demo', headers: { cookie: admin.cookie } })).body;
   has(builds, `v6 · aaaaaaa · <time datetime="${iso}" data-fmt="date">${fallback.date}</time>`);
 });
 
@@ -905,17 +925,20 @@ test('the greeting capitalizes only the first letter of the Google name, for dis
   assert.equal(capitalizeFirst(''), '');
 });
 
-test('admin: an empty pending queue is one compact line, not a card', async () => {
+test('admin: with nothing to decide the inbox opens on finished requests; a new one opens on Needs you', async () => {
   const s = await setup();
   const admin = await webLogin(s, ADMIN, '/admin');
   const empty = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
-  assert.match(empty, /<p class="all-clear"><svg[^]*?<\/svg>Nothing to approve<\/p>/);
-  assert.doesNotMatch(empty, /Pending approval/);
+  assert.match(empty, /aria-current="true">Done<\/a>/);
+  assert.match(empty, /<p class="list-empty">Nothing here\.<\/p>/);
+  const needs = (await s.server.inject({ method: 'GET', url: '/admin?box=needs', headers: { cookie: admin.cookie } })).body;
+  assert.match(needs, /<p class="list-empty">Nothing needs you\./);
 
   await s.server.inject({ method: 'POST', url: '/api/apps/demo/requests', headers: await bearer(s, OSVALDO), payload: { text: VALID } });
   const one = (await s.server.inject({ method: 'GET', url: '/admin', headers: { cookie: admin.cookie } })).body;
-  assert.match(one, /<section class="card"><h2>Pending approval \(1\)<\/h2>/);
-  assert.doesNotMatch(one, /Nothing to approve/);
+  assert.match(one, /aria-current="true">Needs you<span class="count">1<\/span>/);
+  assert.match(one, /<strong>Approve #\d+\?<\/strong>/);
+  assert.doesNotMatch(one, /class="list-empty"/);
 });
 
 test('portal styles: the idea panel sticks on tall desktops only, and idea titles use a lighter weight', async () => {
