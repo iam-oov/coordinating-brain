@@ -6,11 +6,13 @@ import type { Config } from '../config.ts';
 import type { Db } from '../db.ts';
 import type { App, Request, VoiceCall } from '../store.ts';
 import {
+  appendLog,
   createVoiceCall,
   decideRequest,
   decideReview,
   discardRequestById,
   finishVoiceCall,
+  forceRequest,
   getBrainSettings,
   getRequest,
   getUser,
@@ -20,6 +22,7 @@ import {
   markVoiceCallAnswered,
   retryRequestById,
 } from '../store.ts';
+import { FORCED_LOG_LINE } from '../web/html.ts';
 import type { GeminiLiveConnector, GeminiLiveSession, GeminiToolCall, GeminiToolSpec } from './geminiLive.ts';
 import { connectGeminiLive } from './geminiLive.ts';
 
@@ -27,7 +30,17 @@ export type SubmitRequestFn = (
   uid: number,
   slug: string,
   text: string,
+  opts?: { allowCore?: boolean },
 ) => Promise<{ ok: true; request: Request } | { ok: false; error: string }>;
+
+const CLOSING_FAREWELL_RE =
+  /\b(hasta luego|hasta pronto|adi[oó]s|nos vemos|cu[ií]date|chao|chau|bye|goodbye|see you|talk to you later|que tengas (un )?(buen|excelente|bonito)|buen d[ií]a|buenas noches|cuelgo|colgando)\b/i;
+
+export function isClosingFarewell(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned || /[?¿]/.test(cleaned)) return false;
+  return CLOSING_FAREWELL_RE.test(cleaned);
+}
 
 export interface VoiceSessionDeps {
   db: Db;
@@ -39,6 +52,7 @@ export interface VoiceSessionDeps {
   submitRequest: SubmitRequestFn;
   wakeWorker?: () => void;
   connector?: GeminiLiveConnector;
+  farewellHangupDelayMs?: number;
 }
 
 const VOICE_TOOLS: GeminiToolSpec[] = [
@@ -58,6 +72,11 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
           description:
             'Must be true ONLY after you summarized the understood change aloud, asked the user to confirm, and the user explicitly replied yes.',
         },
+        allow_core: {
+          type: 'boolean',
+          description:
+            'Admin only. Set to true only when the admin explicitly confirms the change may modify protected core files, dependencies, or Android permissions and publish directly to main if tests pass.',
+        },
       },
       required: ['text', 'user_confirmed'],
     },
@@ -72,7 +91,7 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   },
   {
     name: 'decide_request',
-    description: 'Take action on a pending, review, or failed request by ID when the user explicitly instructs you.',
+    description: 'Take action on a pending, review, failed, or discarded request by ID when the user explicitly instructs you.',
     parameters: {
       type: 'object',
       properties: {
@@ -82,8 +101,8 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
         },
         action: {
           type: 'string',
-          enum: ['approve', 'retry', 'reject'],
-          description: 'Action to take on the request.',
+          enum: ['approve', 'retry', 'force', 'reject'],
+          description: 'Action to take on the request. Use force (admin only) to rerun a failed or discarded request with protected core unlocked and publish directly if tests pass.',
         },
         reason: {
           type: 'string',
@@ -111,6 +130,7 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
 function buildInstructions(params: {
   appName: string;
   userName: string;
+  isAdmin: boolean;
   incomingCall: VoiceCall | null;
   incomingRequest: Request | null;
   latestVersion: number | null;
@@ -127,9 +147,15 @@ function buildInstructions(params: {
     '4. If the user corrects or adds details, re-summarize the updated change and ask for confirmation again.',
     '5. Only after the user explicitly confirms ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request with user_confirmed=true and a clean 16-280 character prompt.',
     '6. Tell the user the resulting status (approved & building, held for review, or rejected with reason).',
+    ...(params.isAdmin
+      ? [
+          'The user is an admin. If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, main.dart, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
+          'If a previous request was discarded or failed because it needed core access, explain why and offer to force it with decide_request(action="force") so it reruns with the core unlocked and publishes directly if tests pass.',
+        ]
+      : []),
     'Always use list_recent_requests instead of guessing statuses or versions.',
     'Before calling any tool, say a few natural words like "Déjame enviarlo" or "Déjame revisar".',
-    'When the user says goodbye or confirms everything is done, say a brief goodbye and call end_call.',
+    'When the conversation reaches a goodbye or closing conclusion (for example the user says "gracias", "es todo", "nada más", "adiós", "nos vemos", "bye", or confirms they do not need anything else), ALWAYS say a brief farewell and immediately call end_call so the call hangs up automatically. Never leave the call open after saying goodbye.',
   ];
 
   if (params.latestVersion !== null) {
@@ -202,6 +228,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   const instructions = buildInstructions({
     appName: app.name,
     userName: user?.name ?? '',
+    isAdmin,
     incomingCall: isInbound ? call : null,
     incomingRequest,
     latestVersion: latest?.versionCode ?? null,
@@ -211,6 +238,23 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   let ended = false;
   let gemini: GeminiLiveSession | null = null;
   let hangupTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingHangupReason: string | null = null;
+  let currentAgentTurn = '';
+  let interruptedThisTurn = false;
+  const farewellDelayMs = deps.farewellHangupDelayMs ?? 1400;
+
+  const scheduleHangup = (reason: string, delayMs: number) => {
+    if (ended) return;
+    if (hangupTimer) clearTimeout(hangupTimer);
+    hangupTimer = setTimeout(() => finalize(reason), delayMs);
+  };
+
+  const cancelAutoHangup = () => {
+    if (!pendingHangupReason && hangupTimer) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
+  };
 
   const finalize = (reason: string) => {
     if (ended) return;
@@ -249,7 +293,8 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
             'Confirmation required. Summarize the exact change aloud to the user, ask if you understood correctly, wait for their explicit confirmation, and only then call submit_request with user_confirmed=true.',
         };
       }
-      const res = await submitRequest(userId, app.slug, text);
+      const allowCore = isAdmin && tc.args.allow_core === true;
+      const res = await submitRequest(userId, app.slug, text, { allowCore });
       if (!res.ok) {
         sendJson({ type: 'tool_event', name: 'submit_request', ok: false, summary: res.error });
         return { ok: false, error: res.error };
@@ -297,6 +342,16 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Retrying #${target.id}` : 'Could not retry' });
         return { ok: changed, status: changed ? 'approved' : target.status };
       }
+      if (action === 'force') {
+        if (!isAdmin) return { ok: false, error: 'Only an admin can force requests with core unlocked.' };
+        const changed = forceRequest(db, target.id, Date.now(), { skipReview: true });
+        if (changed) {
+          appendLog(db, target.id, FORCED_LOG_LINE);
+          wakeWorker?.();
+        }
+        sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Forced #${target.id} (core unlocked)` : 'Could not force' });
+        return { ok: changed, status: changed ? 'approved' : target.status };
+      }
       if (action === 'reject') {
         const changed =
           target.status === 'pending' && isAdmin
@@ -312,7 +367,8 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
 
     if (tc.name === 'end_call') {
       const reason = typeof tc.args.reason === 'string' && tc.args.reason.trim() ? tc.args.reason.trim() : 'completed';
-      hangupTimer = setTimeout(() => finalize(reason), 1500);
+      pendingHangupReason = reason;
+      scheduleHangup(reason, Math.max(farewellDelayMs, 3500));
       return { ok: true };
     }
 
@@ -336,15 +392,32 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         }
         if (ev.type === 'transcript') {
           transcriptLines.push(`${ev.role}: ${ev.text}`);
+          if (ev.role === 'agent') {
+            currentAgentTurn = currentAgentTurn ? `${currentAgentTurn} ${ev.text}` : ev.text;
+          } else {
+            cancelAutoHangup();
+          }
           sendJson({ type: 'transcript', role: ev.role, text: ev.text });
           return;
         }
         if (ev.type === 'interrupted') {
+          interruptedThisTurn = true;
+          currentAgentTurn = '';
+          cancelAutoHangup();
           sendJson({ type: 'interrupted' });
           return;
         }
         if (ev.type === 'turn_complete') {
+          const spoken = currentAgentTurn;
+          const wasInterrupted = interruptedThisTurn;
+          currentAgentTurn = '';
+          interruptedThisTurn = false;
           sendJson({ type: 'turn_complete' });
+          if (pendingHangupReason) {
+            scheduleHangup(pendingHangupReason, Math.min(farewellDelayMs, 1200));
+          } else if (!wasInterrupted && isClosingFarewell(spoken)) {
+            scheduleHangup('farewell', farewellDelayMs);
+          }
           return;
         }
         if (ev.type === 'go_away') {

@@ -188,11 +188,16 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
   const app = Fastify({ trustProxy: config.trustProxy, logger: false, bodyLimit: 64 * 1024 });
   const voiceWss = new WebSocketServer({ noServer: true });
 
-  async function submitUserRequest(uid: number, slug: string, text: string) {
+  async function submitUserRequest(uid: number, slug: string, text: string, opts?: { allowCore?: boolean }) {
     const pre = moderate(text);
     if (pre.reject) return { ok: false as const, error: pre.reject };
     if (isAdminEmail(config, getUser(db, uid)?.email)) {
-      const created = createRequest(db, uid, slug, text, Date.now(), { status: 'approved' });
+      const allowCore = opts?.allowCore === true;
+      const created = createRequest(db, uid, slug, text, Date.now(), {
+        status: 'approved',
+        forced: allowCore,
+        reviewOk: allowCore,
+      });
       if (created.ok) wakeWorker?.();
       return created;
     }
@@ -1080,7 +1085,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
       ${forceable
         ? html`<details class="confirm"><summary>${ICONS.bolt}Force…</summary>
             <p>Builds #${r.id} again with the core, dependencies and Android permissions unlocked. It goes to main, for
-              everyone. You will review the changes before publishing.</p>
+              everyone, and publishes directly once tests pass.</p>
             <form method="post" action="/admin/requests/${r.id}/force"><button class="danger">${ICONS.bolt}Force #${r.id}</button></form>
           </details>`
         : ''}
@@ -1341,7 +1346,7 @@ export function buildServer({ config, db, google, safetyClassifier, push, gemini
   app.post<{ Params: { id: string } }>('/admin/requests/:id/force', async (req, reply) => {
     if (!isAdmin(req)) return reply.code(403).send('Forbidden');
     const id = Number(req.params.id);
-    if (forceRequest(db, id)) {
+    if (forceRequest(db, id, Date.now(), { skipReview: true })) {
       appendLog(db, id, FORCED_LOG_LINE);
       wakeWorker?.();
     }

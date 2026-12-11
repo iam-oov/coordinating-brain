@@ -178,7 +178,7 @@ export class FcmHttpV1Sender implements PushSender {
   }
 }
 
-export type RequestNotifyEvent = 'built' | 'failed' | 'review';
+export type RequestNotifyEvent = 'built' | 'failed' | 'discarded' | 'review';
 
 export interface RequestNotifyInput {
   userId: number | null;
@@ -224,7 +224,7 @@ export function createPushNotifier(
       const settings = getBrainSettings(db, config);
       const shouldRing =
         (input.event === 'built' && settings.ringOnBuilt) ||
-        ((input.event === 'failed' || input.event === 'review') && settings.ringOnReviewOrFail);
+        ((input.event === 'failed' || input.event === 'discarded' || input.event === 'review') && settings.ringOnReviewOrFail);
 
       const appName = getApp(db, input.appSlug)?.name ?? input.appSlug;
       const summary = input.reason.trim().slice(0, 220);
