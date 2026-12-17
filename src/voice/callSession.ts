@@ -29,12 +29,21 @@ export type SubmitRequestFn = (
   opts?: { allowCore?: boolean; authorEmail?: string; authorName?: string },
 ) => { ok: true; request: Request } | { ok: false; error: string };
 
+const COUNTDOWN_CLOSING_RE =
+  /\b(cuelgo|colgar[eé]|cierro|cerrar[eé]|se cerrar[aá]|hanging up|hang up|closing)\b.{0,32}\b(5|cinco|five)\s+(segundos?|seconds?)\b/i;
+
 const CLOSING_FAREWELL_RE =
   /\b(hasta luego|hasta pronto|adi[oó]s|nos vemos|cu[ií]date|chao|chau|bye|goodbye|see you|talk to you later|que tengas (un )?(buen|excelente|bonito)|buen d[ií]a|buenas noches|cuelgo|colgando)\b/i;
 
-export function isClosingFarewell(text: string): boolean {
+export function isCountdownClosing(text: string): boolean {
   const cleaned = text.trim();
   if (!cleaned || /[?¿]/.test(cleaned)) return false;
+  return COUNTDOWN_CLOSING_RE.test(cleaned);
+}
+
+export function isClosingFarewell(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned || /[?¿]/.test(cleaned) || COUNTDOWN_CLOSING_RE.test(cleaned)) return false;
   return CLOSING_FAREWELL_RE.test(cleaned);
 }
 
@@ -49,29 +58,55 @@ export interface VoiceSessionDeps {
   wakeWorker?: () => void;
   connector?: GeminiLiveConnector;
   farewellHangupDelayMs?: number;
+  countdownHangupDelayMs?: number;
 }
 
 const VOICE_TOOLS: GeminiToolSpec[] = [
   {
+    name: 'manage_draft',
+    description:
+      'Manage the live draft list of requested changes during this call before submitting. Add each idea as the owner describes it, or update, remove, list, or clear items.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['add', 'update', 'remove', 'list', 'clear'],
+          description: 'Action to perform on the current call draft list.',
+        },
+        item: {
+          type: 'string',
+          description: 'Short, clear plain-text description of a single change to add or replace (required for add and update).',
+        },
+        index: {
+          type: 'integer',
+          description: '1-based item number in the draft list (required for update and remove).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'submit_request',
     description:
-      'Submit a clear, concise feature request or bug fix for this app to Coordinating Brain ONLY AFTER you have summarized the exact change aloud to the owner and they explicitly confirmed it in a subsequent turn.',
+      'Submit one consolidated feature request or bug fix covering all items in the draft list to Coordinating Brain ONLY AFTER the owner said they have no more ideas to add, you summarized the full draft list aloud, and they explicitly confirmed in a subsequent turn.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
-          description: 'Clean, actionable description of the change or bug fix to implement (plain text, no markdown).',
+          description:
+            'Clean, compressed, actionable description covering all confirmed items to implement (plain text, no markdown, max 2000 characters).',
         },
         user_confirmed: {
           type: 'boolean',
           description:
-            'Must be true ONLY after you summarized the understood change aloud, asked for confirmation, and the owner explicitly replied yes.',
+            'Must be true ONLY after you summarized the complete list aloud, asked for final confirmation, and the owner explicitly replied yes.',
         },
         allow_core: {
           type: 'boolean',
           description:
-            'Set to true only when the owner explicitly confirms the change may modify protected core files, dependencies, or Android permissions.',
+            'Set to true only when the owner explicitly confirms the changes may modify protected core files, dependencies, or Android permissions.',
         },
       },
       required: ['text', 'user_confirmed'],
@@ -114,7 +149,8 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   },
   {
     name: 'end_call',
-    description: 'Hang up the voice call after saying a brief goodbye.',
+    description:
+      'Hang up the voice call immediately after saying a brief goodbye when the owner explicitly asks to hang up or says goodbye. Do NOT call this for the automatic 5-second post-submission closing countdown.',
     parameters: {
       type: 'object',
       properties: {
@@ -139,18 +175,21 @@ function buildInstructions(params: {
     `You are speaking on a live phone call with ${params.callerName || 'the owner'}.`,
     'Speak naturally, concisely, and warmly in the same language they speak (Spanish by default unless they speak English).',
     'Keep each turn short (1-3 spoken sentences) — this is a phone call, never read markdown or bullet lists.',
-    'When they want a change, feature, or bug fix:',
-    '1. If anything is unclear or ambiguous, ask brief clarifying question(s) until you fully understand what they want.',
-    '2. Before calling submit_request, summarize in 1-2 short spoken sentences the exact change you understood and explicitly ask them to confirm (for example: "Entonces quieres que..., ¿lo entendí bien y lo envío así?").',
-    '3. STOP speaking and wait for their reply. NEVER call submit_request in the same turn you ask for confirmation.',
-    '4. If they correct or add details, re-summarize the updated change and ask for confirmation again.',
-    '5. Only after they explicitly confirm ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request with user_confirmed=true and a clean actionable prompt.',
-    '6. Once submit_request succeeds, confirm in 1 short sentence that it was queued, say a brief natural goodbye, and immediately call end_call — do not ask if they need anything else. If submit_request fails validation, explain why briefly.',
-    'If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
+    'You collect ALL requested changes from the call into a single draft list and submit ONE consolidated request at the end:',
+    '1. When they describe an idea, feature, or bug fix, ask brief clarifying question(s) only if something is unclear.',
+    '2. Record each clear idea in the draft list by calling manage_draft(action="add", item=...). Do NOT call submit_request yet.',
+    '3. After adding an item, confirm briefly that it was noted and ask what else they want to add (for example: "Anotado. ¿Qué más quieres agregar?").',
+    '4. If they want to edit, remove, or review items already in the draft list, use manage_draft(action="update" | "remove" | "list" | "clear").',
+    '5. Wait until they say they have no more ideas (for example: "ya es todo", "nada más", "eso es todo", "that\'s all"). Then summarize and compress the ENTIRE draft list in 1-2 short spoken sentences and ask for ONE final confirmation (for example: "Entonces en resumen quieres..., ¿lo envío así?").',
+    '6. STOP speaking and wait for their reply. NEVER call submit_request in the same turn you ask for confirmation.',
+    '7. If they correct or add details during confirmation, update the draft with manage_draft, re-summarize, and ask for confirmation again.',
+    '8. Only after they explicitly confirm ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request ONCE with user_confirmed=true and a clean, compressed plain-text prompt covering every item in the draft list.',
+    '9. Once submit_request (or decide_request) succeeds, confirm briefly in 1 sentence and explicitly tell them that if they do not need anything else, you will hang up automatically in 5 seconds (for example: "Listo, ya envié tus cambios. Si no necesitas nada más, cuelgo en 5 segundos."). Do NOT call end_call for this 5-second countdown — the server runs the 5-second silence timer automatically and cancels it if they speak again. If submit_request fails validation, explain why briefly.',
+    'If any item in the draft list clearly touches protected core areas (sign-in, Cerebro mailbox/voice, dependencies, or Android permissions), ask during the final confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
     'If a previous request was discarded or failed because it needed core access or clarification, explain why and offer to force it with decide_request(action="force", notes=...) so it incorporates any extra comments, unlocks the core, and publishes directly if tests pass.',
     'Always use list_recent_requests instead of guessing statuses or versions.',
-    'Before calling any tool, say a few natural words like "Déjame enviarlo" or "Déjame revisar".',
-    'When the conversation reaches a goodbye or closing conclusion (for example they say "gracias", "es todo", "nada más", "adiós", "nos vemos", "bye", or confirm they do not need anything else), ALWAYS say a brief farewell and immediately call end_call so the call hangs up automatically. Never leave the call open after saying goodbye.',
+    'Before calling a slow tool like submit_request or list_recent_requests, say a few natural words like "Déjame enviarlo" or "Déjame revisar".',
+    'Only call end_call after a brief farewell when the owner explicitly asks to hang up now or says goodbye directly (for example: "adiós", "cuelga ya", "nos vemos", "bye") and there is no unsubmitted draft waiting for confirmation.',
   ];
 
   if (params.latestVersion !== null) {
@@ -173,7 +212,7 @@ function buildInstructions(params: {
       }
     }
     lines.push(
-      'Greet them immediately, explain the update in 1-2 sentences, and ask if they want to take any action (download/test, retry, force with comments, discard, or submit a follow-up idea).',
+      'Greet them immediately, explain the update in 1-2 sentences, and ask if they want to take any action (download/test, retry, force with comments, discard, or add follow-up ideas).',
     );
   }
 
@@ -227,25 +266,38 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   });
 
   const transcriptLines: string[] = [];
+  const draftItems: string[] = [];
   let ended = false;
   let gemini: GeminiLiveSession | null = null;
   let hangupTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingHangupReason: string | null = null;
-  let hangupAfterTurnReason: string | null = null;
+  let activeHangupCancellable = false;
+  let pendingHangup: { reason: string; delayMs: number } | null = null;
+  let hangupAfterTurn: { reason: string; delayMs: number; cancellable: boolean } | null = null;
   let currentAgentTurn = '';
   let interruptedThisTurn = false;
   const farewellDelayMs = deps.farewellHangupDelayMs ?? 1400;
+  const countdownDelayMs = deps.countdownHangupDelayMs ?? 5000;
+  const countdownSeconds = Math.max(1, Math.round(countdownDelayMs / 1000));
 
-  const scheduleHangup = (reason: string, delayMs: number) => {
+  const draftSnapshot = () => ({
+    ok: true,
+    count: draftItems.length,
+    items: draftItems.map((text, i) => ({ index: i + 1, text })),
+  });
+
+  const scheduleHangup = (reason: string, delayMs: number, cancellable: boolean) => {
     if (ended) return;
     if (hangupTimer) clearTimeout(hangupTimer);
+    activeHangupCancellable = cancellable;
     hangupTimer = setTimeout(() => finalize(reason), delayMs);
   };
 
   const cancelAutoHangup = () => {
-    if (!pendingHangupReason && hangupTimer) {
+    hangupAfterTurn = null;
+    if (activeHangupCancellable && hangupTimer) {
       clearTimeout(hangupTimer);
       hangupTimer = null;
+      activeHangupCancellable = false;
     }
   };
 
@@ -262,6 +314,75 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   };
 
   async function executeTool(tc: GeminiToolCall): Promise<unknown> {
+    if (tc.name === 'manage_draft') {
+      const action = typeof tc.args.action === 'string' ? tc.args.action : '';
+      if (action === 'add') {
+        const item = typeof tc.args.item === 'string' ? tc.args.item.trim() : '';
+        if (!item) return { ok: false, error: 'Item text is required to add to the draft list.' };
+        draftItems.push(item);
+        const index = draftItems.length;
+        sendJson({
+          type: 'tool_event',
+          name: 'manage_draft',
+          action: 'add',
+          ok: true,
+          count: draftItems.length,
+          summary: `+ #${index}: ${item}`,
+        });
+        return draftSnapshot();
+      }
+      if (action === 'update') {
+        const index = Number(tc.args.index);
+        const item = typeof tc.args.item === 'string' ? tc.args.item.trim() : '';
+        if (!Number.isInteger(index) || index < 1 || index > draftItems.length) {
+          return { ok: false, error: 'Valid 1-based item index is required.', count: draftItems.length, items: draftSnapshot().items };
+        }
+        if (!item) return { ok: false, error: 'Replacement item text is required.' };
+        draftItems[index - 1] = item;
+        sendJson({
+          type: 'tool_event',
+          name: 'manage_draft',
+          action: 'update',
+          ok: true,
+          count: draftItems.length,
+          summary: `~ #${index}: ${item}`,
+        });
+        return draftSnapshot();
+      }
+      if (action === 'remove') {
+        const index = Number(tc.args.index);
+        if (!Number.isInteger(index) || index < 1 || index > draftItems.length) {
+          return { ok: false, error: 'Valid 1-based item index is required.', count: draftItems.length, items: draftSnapshot().items };
+        }
+        const [removed] = draftItems.splice(index - 1, 1);
+        sendJson({
+          type: 'tool_event',
+          name: 'manage_draft',
+          action: 'remove',
+          ok: true,
+          count: draftItems.length,
+          summary: `- #${index}: ${removed}`,
+        });
+        return draftSnapshot();
+      }
+      if (action === 'list') {
+        return draftSnapshot();
+      }
+      if (action === 'clear') {
+        draftItems.length = 0;
+        sendJson({
+          type: 'tool_event',
+          name: 'manage_draft',
+          action: 'clear',
+          ok: true,
+          count: 0,
+          summary: 'Lista limpiada',
+        });
+        return draftSnapshot();
+      }
+      return { ok: false, error: 'Unsupported draft action.' };
+    }
+
     if (tc.name === 'list_recent_requests') {
       const recent = listRequests(db, { appSlug: app.slug, limit: 5 });
       const currentLatest = latestBuild(db, app.slug);
@@ -277,13 +398,16 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
     }
 
     if (tc.name === 'submit_request') {
-      const text = typeof tc.args.text === 'string' ? tc.args.text.trim() : '';
+      const providedText = typeof tc.args.text === 'string' ? tc.args.text.trim() : '';
+      const fallbackText =
+        draftItems.length === 1 ? draftItems[0] : draftItems.map((item, i) => `${i + 1}. ${item}`).join('\n');
+      const text = providedText || fallbackText;
       if (!text) return { ok: false, error: 'Request text is required.' };
       if (tc.args.user_confirmed !== true) {
         return {
           ok: false,
           error:
-            'Confirmation required. Summarize the exact change aloud, ask if you understood correctly, wait for explicit confirmation, and only then call submit_request with user_confirmed=true.',
+            'Confirmation required. Summarize the complete draft list aloud, ask for final confirmation, wait for explicit confirmation, and only then call submit_request with user_confirmed=true.',
         };
       }
       const allowCore = tc.args.allow_core === true;
@@ -292,7 +416,8 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         sendJson({ type: 'tool_event', name: 'submit_request', ok: false, summary: res.error });
         return { ok: false, error: res.error };
       }
-      hangupAfterTurnReason = 'request_submitted';
+      draftItems.length = 0;
+      hangupAfterTurn = { reason: 'request_submitted', delayMs: countdownDelayMs, cancellable: true };
       sendJson({
         type: 'tool_event',
         name: 'submit_request',
@@ -306,6 +431,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         requestId: res.request.id,
         status: res.request.status,
         reason: res.request.reason,
+        autoHangupInSeconds: countdownSeconds,
       };
     }
 
@@ -319,7 +445,10 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
       }
       if (action === 'retry') {
         const changed = retryRequestById(db, target.id);
-        if (changed) wakeWorker?.();
+        if (changed) {
+          wakeWorker?.();
+          hangupAfterTurn = { reason: 'request_retry', delayMs: countdownDelayMs, cancellable: true };
+        }
         sendJson({
           type: 'tool_event',
           name: 'decide_request',
@@ -327,7 +456,11 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           requestId: target.id,
           summary: changed ? `Retrying #${target.id}` : 'Could not retry',
         });
-        return { ok: changed, status: changed ? 'approved' : target.status };
+        return {
+          ok: changed,
+          status: changed ? 'approved' : target.status,
+          ...(changed ? { autoHangupInSeconds: countdownSeconds } : {}),
+        };
       }
       if (action === 'force') {
         const notes = typeof tc.args.notes === 'string' ? tc.args.notes.trim() : '';
@@ -335,6 +468,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         if (changed) {
           appendLog(db, target.id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
           wakeWorker?.();
+          hangupAfterTurn = { reason: 'request_force', delayMs: countdownDelayMs, cancellable: true };
         }
         sendJson({
           type: 'tool_event',
@@ -343,10 +477,17 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           requestId: target.id,
           summary: changed ? `Forced #${target.id} (core unlocked)` : 'Could not force',
         });
-        return { ok: changed, status: changed ? 'approved' : target.status };
+        return {
+          ok: changed,
+          status: changed ? 'approved' : target.status,
+          ...(changed ? { autoHangupInSeconds: countdownSeconds } : {}),
+        };
       }
       if (action === 'discard' || action === 'reject') {
         const changed = discardRequestById(db, target.id, reason || 'Descartada por voz.');
+        if (changed) {
+          hangupAfterTurn = { reason: 'request_discard', delayMs: countdownDelayMs, cancellable: true };
+        }
         sendJson({
           type: 'tool_event',
           name: 'decide_request',
@@ -354,15 +495,21 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           requestId: target.id,
           summary: changed ? `Closed #${target.id}` : 'Could not close',
         });
-        return { ok: changed };
+        return {
+          ok: changed,
+          ...(changed ? { autoHangupInSeconds: countdownSeconds } : {}),
+        };
       }
       return { ok: false, error: 'Unsupported action.' };
     }
 
     if (tc.name === 'end_call') {
+      if (hangupAfterTurn?.cancellable) {
+        return { ok: true, autoHangupInSeconds: countdownSeconds };
+      }
       const reason = typeof tc.args.reason === 'string' && tc.args.reason.trim() ? tc.args.reason.trim() : 'completed';
-      pendingHangupReason = reason;
-      scheduleHangup(reason, Math.max(farewellDelayMs, 3500));
+      pendingHangup = { reason, delayMs: farewellDelayMs };
+      scheduleHangup(reason, Math.max(farewellDelayMs, 3500), false);
       return { ok: true };
     }
 
@@ -389,7 +536,6 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           if (ev.role === 'agent') {
             currentAgentTurn = currentAgentTurn ? `${currentAgentTurn} ${ev.text}` : ev.text;
           } else {
-            hangupAfterTurnReason = null;
             cancelAutoHangup();
           }
           sendJson({ type: 'transcript', role: ev.role, text: ev.text });
@@ -398,7 +544,6 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         if (ev.type === 'interrupted') {
           interruptedThisTurn = true;
           currentAgentTurn = '';
-          hangupAfterTurnReason = null;
           cancelAutoHangup();
           sendJson({ type: 'interrupted' });
           return;
@@ -409,14 +554,16 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           currentAgentTurn = '';
           interruptedThisTurn = false;
           sendJson({ type: 'turn_complete' });
-          if (pendingHangupReason) {
-            scheduleHangup(pendingHangupReason, Math.min(farewellDelayMs, 1200));
-          } else if (!wasInterrupted && hangupAfterTurnReason) {
-            const reason = hangupAfterTurnReason;
-            hangupAfterTurnReason = null;
-            scheduleHangup(reason, farewellDelayMs);
+          if (!wasInterrupted && hangupAfterTurn) {
+            const next = hangupAfterTurn;
+            hangupAfterTurn = null;
+            scheduleHangup(next.reason, next.delayMs, next.cancellable);
+          } else if (pendingHangup) {
+            scheduleHangup(pendingHangup.reason, Math.min(pendingHangup.delayMs, 1200), false);
+          } else if (!wasInterrupted && isCountdownClosing(spoken)) {
+            scheduleHangup('countdown_close', countdownDelayMs, true);
           } else if (!wasInterrupted && isClosingFarewell(spoken)) {
-            scheduleHangup('farewell', farewellDelayMs);
+            scheduleHangup('farewell', farewellDelayMs, true);
           }
           return;
         }
@@ -479,6 +626,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
       if (msg.type === 'hangup') {
         finalize('user_hangup');
       } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+        cancelAutoHangup();
         transcriptLines.push(`user: ${msg.text.trim()}`);
         gemini.sendText(msg.text.trim(), true);
       }

@@ -20,7 +20,7 @@ import {
   upsertApp,
   upsertPushToken,
 } from '../src/store.ts';
-import { isClosingFarewell, runVoiceCallSession } from '../src/voice/callSession.ts';
+import { isClosingFarewell, isCountdownClosing, runVoiceCallSession } from '../src/voice/callSession.ts';
 import type { GeminiLiveConnectOptions, GeminiLiveSession } from '../src/voice/geminiLive.ts';
 import { buildGeminiSetupMessage, parseGeminiLiveMessage } from '../src/voice/geminiLive.ts';
 import { ALLOWED_EMAIL, fakeGoogle, tempDir, testSetup } from './helpers.ts';
@@ -450,9 +450,12 @@ test('voice session auto-hangs up cleanly when agent concludes with a farewell w
   }
 });
 
-test('voice session auto-hangs up after confirming a submitted request even without end_call, and main.dart is not protected', async () => {
+test('voice session collects draft items, submits once, and runs a cancellable 5s countdown after turn_complete', async () => {
   assert.ok(!TALK_BUDDY.protectedPaths.includes('app/lib/main.dart'));
   assert.ok(!JEEP_OBD2.protectedPaths.includes('lib/main.dart'));
+  assert.equal(isCountdownClosing('Listo, ya envié tus cambios. Si no necesitas nada más, cuelgo en 5 segundos.'), true);
+  assert.equal(isClosingFarewell('Listo, ya envié tus cambios. Si no necesitas nada más, cuelgo en 5 segundos.'), false);
+  assert.equal(isCountdownClosing('If you do not need anything else, I will hang up in 5 seconds.'), true);
 
   const { config, db } = testSetup();
   const voiceConfig = { ...config, voice: { ...config.voice, geminiApiKey: 'fake-key' } };
@@ -462,12 +465,15 @@ test('voice session auto-hangs up after confirming a submitted request even with
 
   let liveOpts: GeminiLiveConnectOptions | null = null;
   let geminiClosed = false;
+  const toolResults: Array<Array<{ id: string; name: string; result: unknown }>> = [];
   const fakeConnector = async (opts: GeminiLiveConnectOptions): Promise<GeminiLiveSession> => {
     liveOpts = opts;
     return {
       sendAudio() {},
       sendText() {},
-      sendToolResults() {},
+      sendToolResults(results) {
+        toolResults.push(results);
+      },
       close() {
         geminiClosed = true;
       },
@@ -483,7 +489,8 @@ test('voice session auto-hangs up after confirming a submitted request even with
       callerName: 'Osvaldo',
       submitRequest: (slug, text) => createRequest(db, { appSlug: slug, text }),
       connector: fakeConnector,
-      farewellHangupDelayMs: 40,
+      farewellHangupDelayMs: 30,
+      countdownHangupDelayMs: 140,
     });
   });
 
@@ -505,21 +512,167 @@ test('voice session auto-hangs up after confirming a submitted request even with
 
     await readyPromise;
     const opts = liveOpts!;
-    assert.match(opts.instructions, /Once submit_request succeeds, confirm in 1 short sentence.*call end_call/i);
+    assert.match(opts.instructions, /manage_draft/i);
+    assert.match(opts.instructions, /5 seconds/i);
 
-    // Agent submits the request, confirms without calling end_call or saying a farewell keyword, and completes its turn
+    // Owner adds 3 ideas, updates #2, and removes #1 -> live tool_event chips emitted, nothing submitted yet
     opts.onEvent({
       type: 'tool_calls',
-      calls: [{ id: 'tc-1', name: 'submit_request', args: { text: 'Cambiar el color principal a azul', user_confirmed: true } }],
+      calls: [
+        { id: 'd1', name: 'manage_draft', args: { action: 'add', item: 'Cambiar color principal a azul' } },
+        { id: 'd2', name: 'manage_draft', args: { action: 'add', item: 'Agregar botón de modo lento' } },
+        { id: 'd3', name: 'manage_draft', args: { action: 'add', item: 'Mostrar contador de frases' } },
+      ],
     });
     await new Promise((r) => setTimeout(r, 30));
-    opts.onEvent({ type: 'transcript', role: 'agent', text: 'Listo, tu solicitud ya quedó en cola.' });
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [
+        { id: 'd4', name: 'manage_draft', args: { action: 'update', index: 2, item: 'Agregar botón de modo lento con ícono de tortuga' } },
+        { id: 'd5', name: 'manage_draft', args: { action: 'remove', index: 1 } },
+        { id: 'd6', name: 'manage_draft', args: { action: 'list' } },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 0);
+    const listRes = toolResults[1][2].result as { ok: boolean; count: number; items: Array<{ index: number; text: string }> };
+    assert.equal(listRes.ok, true);
+    assert.equal(listRes.count, 2);
+    assert.deepEqual(listRes.items, [
+      { index: 1, text: 'Agregar botón de modo lento con ícono de tortuga' },
+      { index: 2, text: 'Mostrar contador de frases' },
+    ]);
+    assert.ok(events.some((e) => e.type === 'tool_event' && e.summary === '+ #1: Cambiar color principal a azul'));
+    assert.ok(events.some((e) => e.type === 'tool_event' && e.summary === '~ #2: Agregar botón de modo lento con ícono de tortuga'));
+    assert.ok(events.some((e) => e.type === 'tool_event' && e.summary === '- #1: Cambiar color principal a azul'));
+
+    // Owner confirms the compressed summary -> 1 consolidated request created, draft cleared
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [
+        {
+          id: 's1',
+          name: 'submit_request',
+          args: {
+            text: 'Agregar botón de modo lento con ícono de tortuga y mostrar un contador de frases.',
+            user_confirmed: true,
+          },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 1);
+
+    // Even if the model accidentally calls end_call right after submit_request, the 5s cancellable countdown is preserved
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'e1', name: 'end_call', args: { reason: 'done' } }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    opts.onEvent({
+      type: 'transcript',
+      role: 'agent',
+      text: 'Listo, ya envié tus cambios. Si no necesitas nada más, cuelgo en 5 segundos.',
+    });
+    opts.onEvent({ type: 'turn_complete' });
+
+    // Owner speaks before countdown expires -> countdown is cancelled and call stays open
+    await new Promise((r) => setTimeout(r, 60));
+    opts.onEvent({ type: 'transcript', role: 'user', text: 'Espera, quiero agregar algo más' });
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(geminiClosed, false);
+    assert.equal(client.readyState, WebSocket.OPEN);
+
+    // Verify draft was cleared after the first submit_request
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'd7', name: 'manage_draft', args: { action: 'list' } }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const afterSubmitList = toolResults[toolResults.length - 1][0].result as { count: number };
+    assert.equal(afterSubmitList.count, 0);
+
+    // Owner submits a second consolidated request (falling back to draft text) and stays silent -> hangs up after countdown
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'd8', name: 'manage_draft', args: { action: 'add', item: 'Hacer el botón de micrófono más grande' } }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 's2', name: 'submit_request', args: { text: '', user_confirmed: true } }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const startedAt = Date.now();
+    opts.onEvent({
+      type: 'transcript',
+      role: 'agent',
+      text: 'Listo, ya envié ese cambio también. Si no necesitas nada más, cuelgo en 5 segundos.',
+    });
     opts.onEvent({ type: 'turn_complete' });
 
     await closedPromise;
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs >= 100, `expected countdown delay >= 100ms, got ${elapsedMs}ms`);
     assert.equal(geminiClosed, true);
     const endedEv = events.find((e) => e.type === 'ended') as { reason?: string } | undefined;
     assert.equal(endedEv?.reason, 'request_submitted');
+    const reqs = listRequests(db, { appSlug: 'talkbuddy' });
+    assert.equal(reqs.length, 2);
+    assert.equal(reqs[0].text, 'Hacer el botón de micrófono más grande');
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+
+test('disconnecting with unconfirmed draft items discards them without submitting any request', async () => {
+  const { config, db } = testSetup();
+  const voiceConfig = { ...config, voice: { ...config.voice, geminiApiKey: 'fake-key' } };
+  upsertApp(db, TALK_BUDDY);
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+
+  let liveOpts: GeminiLiveConnectOptions | null = null;
+  const fakeConnector = async (opts: GeminiLiveConnectOptions): Promise<GeminiLiveSession> => {
+    liveOpts = opts;
+    return { sendAudio() {}, sendText() {}, sendToolResults() {}, close() {} };
+  };
+
+  wss.on('connection', (ws) => {
+    void runVoiceCallSession(ws, {
+      db,
+      config: voiceConfig,
+      app: TALK_BUDDY,
+      callerEmail: ALLOWED_EMAIL,
+      callerName: 'Osvaldo',
+      submitRequest: (slug, text) => createRequest(db, { appSlug: slug, text }),
+      connector: fakeConnector,
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const addr = wss.address();
+    assert.ok(addr && typeof addr === 'object');
+    const client = new WebSocket(`ws://127.0.0.1:${addr.port}`);
+    await new Promise<void>((resolve, reject) => {
+      client.on('error', reject);
+      client.on('message', (data) => {
+        const parsed = JSON.parse(data.toString('utf8')) as { type?: string };
+        if (parsed.type === 'ready') resolve();
+      });
+    });
+
+    liveOpts!.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'd1', name: 'manage_draft', args: { action: 'add', item: 'Idea sin confirmar' } }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    client.close();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 0);
   } finally {
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   }

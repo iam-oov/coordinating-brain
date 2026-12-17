@@ -24,7 +24,7 @@ export const FORBIDDEN_LINES: { label: string; pattern: RegExp }[] = [
   { label: 'datos codificados largos', pattern: /\b[0-9a-fA-F]{64,}\b/ },
 ];
 
-export const DEFAULT_MAX_LINES = 800;
+export const DEFAULT_MAX_LINES = 2000;
 
 export const FORCED_EXTRA_FILES = ['pubspec.yaml', 'android/app/src/main/AndroidManifest.xml'];
 

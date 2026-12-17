@@ -116,9 +116,14 @@ test('rejects long encoded blobs in new lines', async () => {
   assert.equal(g.ok, false);
 });
 
-test('rejects changes that are too large', async () => {
+test('rejects changes that are too large while allowing multi-item diffs up to 2000 lines', async () => {
+  const dirOk = repo();
+  write(dirOk, 'lib/medium.dart', 'int a = 1;\n'.repeat(1200));
+  const ok = await checkDiff(dirOk, { allowedPaths: ALLOWED });
+  assert.equal(ok.ok, true, ok.problems.join('; '));
+
   const dir = repo();
-  write(dir, 'lib/big.dart', 'int a = 1;\n'.repeat(900));
+  write(dir, 'lib/big.dart', 'int a = 1;\n'.repeat(2100));
   const g = await checkDiff(dir, { allowedPaths: ALLOWED });
   assert.equal(g.ok, false);
   assert.match(g.problems.join('\n'), /demasiadas líneas/);
