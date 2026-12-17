@@ -178,10 +178,9 @@ export class FcmHttpV1Sender implements PushSender {
   }
 }
 
-export type RequestNotifyEvent = 'built' | 'failed' | 'discarded' | 'review';
+export type RequestNotifyEvent = 'built' | 'failed' | 'discarded';
 
 export interface RequestNotifyInput {
-  userId: number | null;
   appSlug: string;
   requestId: number;
   event: RequestNotifyEvent;
@@ -217,14 +216,14 @@ export function createPushNotifier(
     },
 
     async notifyRequestEvent(input: RequestNotifyInput): Promise<{ sent: number; callId?: string }> {
-      if (!sender || input.userId === null) return { sent: 0 };
-      const tokens = listPushTokens(db, input.userId, input.appSlug);
+      if (!sender) return { sent: 0 };
+      const tokens = listPushTokens(db, input.appSlug);
       if (tokens.length === 0) return { sent: 0 };
 
       const settings = getBrainSettings(db, config);
       const shouldRing =
         (input.event === 'built' && settings.ringOnBuilt) ||
-        ((input.event === 'failed' || input.event === 'discarded' || input.event === 'review') && settings.ringOnReviewOrFail);
+        ((input.event === 'failed' || input.event === 'discarded') && settings.ringOnFail);
 
       const appName = getApp(db, input.appSlug)?.name ?? input.appSlug;
       const summary = input.reason.trim().slice(0, 220);
@@ -240,7 +239,6 @@ export function createPushNotifier(
         createVoiceCall(db, {
           id: callId,
           appSlug: input.appSlug,
-          userId: input.userId,
           requestId: input.requestId,
           direction: 'inbound',
           triggerEvent: input.event,

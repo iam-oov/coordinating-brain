@@ -12,9 +12,9 @@ import { openDb } from '../src/db.ts';
 import type { GoogleAuth } from '../src/google.ts';
 import { GoogleAuthError, createGoogleVerifier } from '../src/google.ts';
 import type { App } from '../src/store.ts';
-import { grantApps, upsertApp } from '../src/store.ts';
+import { upsertApp } from '../src/store.ts';
 
-export const ADMIN_EMAIL = 'admin@example.test';
+export const ALLOWED_EMAIL = 'owner@example.test';
 export const GOOGLE_CLIENT_ID = 'test-client.apps.googleusercontent.com';
 
 export function tempDir(prefix = 'brain-test-'): string {
@@ -25,11 +25,10 @@ export function testSetup(): { config: Config; db: Db; dir: string } {
   const dir = tempDir();
   const config = loadConfig({
     DATA_DIR: dir,
-    ADMIN_EMAILS: ADMIN_EMAIL,
+    ALLOWED_EMAILS: ALLOWED_EMAIL,
     GOOGLE_WEB_CLIENT_ID: GOOGLE_CLIENT_ID,
     GOOGLE_WEB_CLIENT_SECRET: 'test-secret',
     SANDBOX: 'none',
-    AUTO_APPROVE: '0',
     PUBLIC_URL: 'https://cerebro.example.test',
   } as NodeJS.ProcessEnv);
   const db = openDb(config.dbPath);
@@ -123,15 +122,6 @@ export function pushToRemote(remote: string, branch: string, files: Record<strin
   sh(clone, 'git', 'add', '-A');
   sh(clone, 'git', '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', message);
   sh(clone, 'git', 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`);
-}
-
-export function createTestUser(db: Db, name: string, email: string, apps: string[], sub = `sub-${email}`): number {
-  const res = db
-    .prepare('INSERT INTO users (name, email, google_sub, created_at) VALUES (?, ?, ?, ?)')
-    .run(name, email, sub, Date.now());
-  const id = Number(res.lastInsertRowid);
-  grantApps(db, id, apps);
-  return id;
 }
 
 export interface IdTokenClaims {

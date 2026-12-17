@@ -4,11 +4,11 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import type { App, Request } from '../src/store.ts';
-import { DirectSandbox } from '../src/worker/sandbox.ts';
+import { createRequest, getRequest } from '../src/store.ts';
 import { ClaudeCliRunner, brainSecretPaths, systemPrompt, userPrompt } from '../src/worker/runner.ts';
+import { DirectSandbox } from '../src/worker/sandbox.ts';
 import { startWorker } from '../src/worker/worker.ts';
-import { createRequest, decideRequest, getRequest } from '../src/store.ts';
-import { createTestUser, makeRemoteApp, registerApp, tempDir, testSetup } from './helpers.ts';
+import { makeRemoteApp, registerApp, tempDir, testSetup } from './helpers.ts';
 
 const app: App = {
   slug: 'demo',
@@ -45,14 +45,14 @@ process.exit(${exitCode});
 
 test('the request is fenced as data and the rules forbid shell, network and protected files', () => {
   const sys = systemPrompt(app);
-  assert.match(sys, /DATA written by a user/);
+  assert.match(sys, /DATA between <solicitud> tags/);
   assert.match(sys, /lib\/, test\//);
   assert.match(sys, /RECHAZO:/);
   const user = userPrompt({ cwd: '.', app, request, attempt: 1 });
   assert.match(user, /<solicitud>\nCambiar el color del botón principal a verde\n<\/solicitud>/);
   assert.match(sys, /Do not add dependencies/);
   const forced = systemPrompt(app, true);
-  assert.match(forced, /explicitly approved/);
+  assert.match(forced, /explicitly unlocked protected files/);
   assert.match(forced, /including the protected core \(lib\/core\/\)/);
   assert.match(forced, /AndroidManifest\.xml only to add permissions/);
   assert.match(forced, /Never touch Gradle files/);
@@ -61,14 +61,13 @@ test('the request is fenced as data and the rules forbid shell, network and prot
   assert.match(retry, /<salida>\nerror: x\n<\/salida>/);
 });
 
-test('the rules forbid code comments outside tests and ask for a plain user-facing reply', () => {
+test('the rules forbid code comments outside tests and ask for a plain Spanish reply', () => {
   for (const sys of [systemPrompt(app), systemPrompt(app, true)]) {
     assert.doesNotMatch(sys, /Code comments in English/);
     assert.match(sys, /Do not write code comments/);
     assert.match(sys, /only in test files/);
-    assert.match(sys, /shown to the user who asked for the change/);
+    assert.match(sys, /shown to the owner/);
     assert.match(sys, /one or two short sentences in Spanish/);
-    assert.match(sys, /what the user will see in the app/);
     assert.match(sys, /do not mention tests, the analyzer, the build, the pipeline, file names or packages/);
   }
 });
@@ -167,9 +166,9 @@ test('worker: wake() processes an approved request right away; stop() ends the l
   const { config, db } = testSetup();
   const { app: remoteApp } = makeRemoteApp();
   registerApp(db, remoteApp);
-  createTestUser(db, 'osvaldo', 'osvaldo@example.test', [remoteApp.slug]);
-  const r = createRequest(db, 1, remoteApp.slug, 'Agregar una pantalla de bienvenida al iniciar');
+  const r = createRequest(db, { appSlug: remoteApp.slug, text: 'Agregar una pantalla de bienvenida al iniciar' });
   assert.ok(r.ok);
+  assert.equal(r.request.status, 'approved');
   const runner = {
     implement: async ({ cwd }: { cwd: string }) => {
       fs.writeFileSync(path.join(cwd, 'lib', 'w.dart'), '// w\n');
@@ -178,7 +177,6 @@ test('worker: wake() processes an approved request right away; stop() ends the l
     toSpanish: async (text: string) => text,
   };
   const worker = startWorker({ db, config, runner, sandbox: new DirectSandbox() }, 60_000);
-  decideRequest(db, r.request.id, { approve: true });
   worker.wake();
   for (let i = 0; i < 100 && getRequest(db, r.request.id)?.status !== 'built'; i++) {
     await new Promise((res) => setTimeout(res, 50));

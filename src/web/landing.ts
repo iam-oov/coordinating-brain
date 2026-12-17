@@ -22,25 +22,20 @@ export const GOOGLE_G = raw(`<svg class="g-logo" viewBox="0 0 48 48" aria-hidden
   <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
 </svg>`);
 
-const BRANCHES = raw(`<svg class="branches" viewBox="0 0 420 356" role="img"
-  aria-label="Your version of the app grows out of the base version as a branch of its own, with the changes you asked for.">
+const PIPELINE_GRAPHIC = raw(`<svg class="branches" viewBox="0 0 420 330" role="img"
+  aria-label="Each approved idea is built, verified in a sandbox, committed to main, and published as a new APK.">
   <g fill="none" stroke-linecap="round">
-    <path class="trunk draw" d="M60 20V320" stroke-width="6"/>
-    <path class="other draw" d="M60 200c0 40 70 30 70 70v50" stroke-width="4"/>
-    <path class="mine draw" d="M60 92c0 54 170 28 170 84v144" stroke-width="6"/>
+    <path class="trunk draw" d="M90 24V304" stroke-width="6"/>
   </g>
-  <circle class="stem" cx="60" cy="56" r="7"/>
-  <circle class="stem" cx="60" cy="150" r="7"/>
-  <circle class="stem" cx="60" cy="262" r="7"/>
+  <circle class="stem" cx="90" cy="56" r="8"/>
+  <circle class="node" cx="90" cy="138" r="10"/>
+  <circle class="node" cx="90" cy="216" r="10"/>
+  <circle class="node" cx="90" cy="286" r="10"/>
   <g class="late">
-    <circle class="ghost" cx="130" cy="292" r="7"/>
-    <circle class="node" cx="230" cy="214" r="10"/>
-    <circle class="node" cx="230" cy="282" r="10"/>
-    <text class="faint" x="76" y="34">base version</text>
-    <text x="246" y="166">your version</text>
-    <text x="250" y="219">Dark mode</text>
-    <text x="250" y="287">Microphone button</text>
-    <text class="faint" x="130" y="348" text-anchor="middle">someone else</text>
+    <text class="faint" x="116" y="61">main · base release</text>
+    <text x="116" y="143">Dark mode</text>
+    <text x="116" y="221">Voice quick prompt</text>
+    <text x="116" y="291">Latest APK published</text>
   </g>
 </svg>`);
 
@@ -50,11 +45,11 @@ export function signInButton(next: string, label = 'Sign in with Google'): Raw {
 
 export function topbar(signInEnabled: boolean, signedIn = false): Raw {
   return html`<header class="topbar">
-    <a class="brand" href="${signedIn ? '/apks' : '/'}">${BRAND_MARK}Cerebro</a>
+    <a class="brand" href="${signedIn ? '/admin' : '/'}">${BRAND_MARK}Cerebro</a>
     ${signedIn
-      ? html`<a class="button secondary" href="/apks">${ICONS.apps}Your apps</a>`
+      ? html`<a class="button secondary" href="/admin">${ICONS.shield}Console</a>`
       : signInEnabled
-        ? html`<a class="button secondary" href="/auth/google/start?next=%2Fapks">${ICONS.login}Sign in</a>`
+        ? html`<a class="button secondary" href="/auth/google/start?next=%2Fadmin">${ICONS.login}Sign in</a>`
         : ''}
   </header>`;
 }
@@ -77,59 +72,50 @@ function appLink(a: AppPage): Raw {
 
 export function landingPage(signInEnabled: boolean): Raw {
   const cta = signInEnabled
-    ? signInButton('/apks')
+    ? signInButton('/admin')
     : html`<p class="error">Google sign-in is not configured.</p>`;
   return html`
     ${topbar(signInEnabled)}
 
     <section class="hero">
       <div>
-        <h1>Your app, with the changes you ask for.</h1>
+        <h1>Personal apps, improved on demand.</h1>
         <p class="lead">
-          Cerebro collects ideas from the people who use an app, like Jeep OBD2. If the owner approves your idea, an AI
-          builds it, tests it and delivers it as your own version of the app.
+          Cerebro turns ideas sent by voice or text into verified Android builds. An AI coding agent edits the repo,
+          runs sandboxed tests and publishes the updated APK straight to main.
         </p>
         ${cta}
-        <p class="muted note">We only use your Google name and email.</p>
+        <p class="muted note">Sign-in is restricted to authorized accounts. Public APKs below need no account.</p>
       </div>
-      ${BRANCHES}
+      ${PIPELINE_GRAPHIC}
     </section>
 
     <section class="section">
       <h2>Cerebro's apps</h2>
       <div class="apps">${APP_PAGES.map(appLink)}</div>
       <p class="scope muted">
-        Cerebro only works with this project's apps. It does not work with Play Store apps or apps from other
-        developers: it can only change the code of the apps that live here.
+        Cerebro only manages this project's own apps and builds directly from their GitHub repositories.
       </p>
     </section>
 
     <section class="section">
       <h2>How it works</h2>
       <ol class="steps">
-        <li><strong>Write your idea</strong>From the app's suggestions button or from this page. Up to 280 characters.</li>
-        <li><strong>The owner reviews it</strong>Nothing gets built without their approval.</li>
-        <li><strong>An AI builds and tests it</strong>If the tests or the build fail, nothing is published.</li>
-        <li><strong>Download your version</strong>Your changes live in your own branch. Other people's changes don't affect you.</li>
+        <li><strong>Send an idea</strong>From the console, the Android app or a live voice call.</li>
+        <li><strong>AI implements it</strong>A coding agent edits the codebase within safety guardrails.</li>
+        <li><strong>Sandbox verifies it</strong>Automated analysis and tests run without network or secrets.</li>
+        <li><strong>APK published</strong>Once tests and build pass, the commit lands on main and the APK is ready to download.</li>
       </ol>
     </section>
 
     <section class="section">
-      <h2>What never changes</h2>
+      <h2>What stays safe</h2>
       <div class="promises">
-        <p><strong>The core is protected</strong>The essential parts of each app are out of reach for any request.</p>
-        <p><strong>Everything is public</strong>Your ideas and your version's code are on <a href="${GITHUB_URL}">GitHub</a>. Don't write personal data.</p>
-        <p><strong>New code runs isolated</strong>Tests run without internet and without access to keys or passwords.</p>
+        <p><strong>Protected core by default</strong>Critical auth and mailbox files stay guarded unless explicitly forced.</p>
+        <p><strong>Reversible history</strong>Commits land linearly on <a href="${GITHUB_URL}">GitHub</a> and any build can be reverted with one click.</p>
+        <p><strong>Isolated test runs</strong>Tests run without internet and without access to keys or passwords.</p>
       </div>
     </section>
-
-    ${signInEnabled
-      ? html`<section class="closing">
-          <h2>Have an idea for one of these apps?</h2>
-          <p class="muted">Sign in with your Google account and send it. You'll see here when your version is ready.</p>
-          ${signInButton('/apks')}
-        </section>`
-      : ''}
 
     ${footer()}
   `;
@@ -143,8 +129,7 @@ export function appDetailPage(a: AppPage, hasBuild: boolean, signInEnabled: bool
       <p class="lead">${a.summary}</p>
       ${hasBuild
         ? html`<p><a class="button" href="/apps/${a.slug}/apk" download>${ICONS.download}Download ${a.name} for Android</a></p>
-            <p class="hint">This is the base version. When you open it, sign in with Google; from the suggestions button you
-              can ask for changes and get your own version.</p>`
+            <p class="hint">Latest published Android build directly from main.</p>`
         : html`<p class="muted">There is no published APK of ${a.name} yet.</p>`}
       <details class="hint"><summary>How do I install an APK?</summary>
         <p>The app is not on the Play Store. When you open the downloaded file, Android will ask you to let your browser
@@ -164,31 +149,29 @@ export function privacyPage(signInEnabled: boolean, signedIn: boolean): Raw {
     ${topbar(signInEnabled, signedIn)}
     <article class="prose">
       <h1>Privacy</h1>
-      <p class="muted">Cerebro (cerebro.valdoh.com) and its apps. Last updated: November 21, 2026.</p>
+      <p class="muted">Cerebro (cerebro.valdoh.com) and its apps. Last updated: December 16, 2026.</p>
+
+      <h2>Access</h2>
+      <p>Sign-in is restricted to whitelisted Google accounts only. We verify your Google email and name to open a
+        session cookie or app bearer token. Public app pages and APK downloads require no account.</p>
 
       <h2>What we store</h2>
       <ul>
-        <li>From your Google account: your name, your email and your account ID. We ask for nothing else.</li>
-        <li>The ideas you send, their status and the versions of the app built for you.</li>
-        <li>A session cookie so you don't have to sign in every time.</li>
+        <li>Session tokens for whitelisted accounts, plus push tokens and voice transcripts for active apps.</li>
+        <li>Requests submitted through the console, app or voice calls, and the resulting build logs and APKs.</li>
       </ul>
 
       <h2>What is public</h2>
-      <p>The text of your ideas does not carry your name, but the code built from them is published on GitHub, in a
-        branch named after your user number. That is why you should not write personal data in your ideas.</p>
-
-      <h2>What we use it for</h2>
-      <p>Only to let you sign in, send ideas and download your version. We don't sell or share your data, there are no
-        ads and no trackers. Approved ideas are sent to Anthropic (Claude) to be built.</p>
+      <p>Code generated from implemented requests is committed to the app's repository on GitHub. Requests themselves
+        should not include personal secrets or credentials.</p>
 
       <h2>In the apps</h2>
       <p>Jeep OBD2 keeps your vehicles and your API keys only on your phone, encrypted. The keys are only sent to
         Anthropic and YouTube when you search for repair videos.</p>
 
-      <h2>Where it lives and how to delete it</h2>
-      <p>The data is on a private server. To delete your account and your data, write to
-        <a href="mailto:osvaldo.javier14@gmail.com">osvaldo.javier14@gmail.com</a>. Code already published on GitHub can
-        be removed along with your branch.</p>
+      <h2>Contact</h2>
+      <p>The data lives on a private server. For questions or deletion requests, write to
+        <a href="mailto:osvaldo.javier14@gmail.com">osvaldo.javier14@gmail.com</a>.</p>
     </article>
     ${footer()}
   `;

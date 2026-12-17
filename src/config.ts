@@ -20,7 +20,7 @@ export interface VoiceConfig {
   model: string;
   voice: string;
   ringOnBuilt: boolean;
-  ringOnReviewOrFail: boolean;
+  ringOnFail: boolean;
 }
 
 export interface FcmConfig {
@@ -38,16 +38,14 @@ export interface Config {
   apksDir: string;
   workDir: string;
   google: { webClientId: string; webClientSecret: string };
-  adminEmails: string[];
+  allowedEmails: string[];
   sandbox: 'systemd' | 'none' | '';
   sandboxDir: string;
   sessionDays: number;
   workerEnabled: boolean;
   workerPollMs: number;
   defaultAgent: AgentKind;
-  autoApprove: boolean;
   monthlyBudgetUsd: number;
-  classifierModel: string;
   claude: ClaudeConfig;
   agy: AgyConfig;
   voice: VoiceConfig;
@@ -67,8 +65,8 @@ function sandboxMode(value: string | undefined): Config['sandbox'] {
   return value === 'systemd' || value === 'none' ? value : '';
 }
 
-export function isAdminEmail(config: Config, email: string | null | undefined): boolean {
-  return !!email && config.adminEmails.includes(email.toLowerCase());
+export function isAllowedEmail(config: Config, email: string | null | undefined): boolean {
+  return !!email && config.allowedEmails.includes(email.trim().toLowerCase());
 }
 
 function agentKind(value: string | undefined): AgentKind {
@@ -94,16 +92,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     apksDir: path.join(dataDir, 'apks'),
     workDir: path.join(dataDir, 'work'),
     google: { webClientId: env.GOOGLE_WEB_CLIENT_ID ?? '', webClientSecret: env.GOOGLE_WEB_CLIENT_SECRET ?? '' },
-    adminEmails: emailList(env.ADMIN_EMAILS),
+    allowedEmails: emailList(env.ALLOWED_EMAILS || env.ADMIN_EMAILS),
     sandbox: sandboxMode(env.SANDBOX),
     sandboxDir: env.SANDBOX_DIR ?? '/var/lib/cb-sandbox',
     sessionDays: 30,
     workerEnabled: env.WORKER_ENABLED !== '0',
     workerPollMs: Number(env.WORKER_POLL_SECONDS ?? 15) * 1000,
     defaultAgent: agentKind(env.AGENT_KIND),
-    autoApprove: env.AUTO_APPROVE !== '0',
     monthlyBudgetUsd: Number(env.MONTHLY_BUDGET_USD ?? 50),
-    classifierModel: env.CLASSIFIER_MODEL ?? 'claude-sonnet-5-5',
     claude: {
       bin: env.CLAUDE_BIN ?? 'claude',
       model: env.CLAUDE_MODEL ?? 'claude-opus-5-5',
@@ -120,7 +116,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       model: env.GEMINI_LIVE_MODEL ?? 'gemini-3.8-live',
       voice: env.GEMINI_VOICE ?? 'Charon',
       ringOnBuilt: env.RING_ON_BUILT !== '0',
-      ringOnReviewOrFail: env.RING_ON_REVIEW_OR_FAIL !== '0',
+      ringOnFail: (env.RING_ON_FAIL ?? env.RING_ON_REVIEW_OR_FAIL) !== '0',
     },
     fcm: {
       serviceAccountFile: env.FCM_SERVICE_ACCOUNT_FILE ?? '',

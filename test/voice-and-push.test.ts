@@ -23,7 +23,7 @@ import {
 import { isClosingFarewell, runVoiceCallSession } from '../src/voice/callSession.ts';
 import type { GeminiLiveConnectOptions, GeminiLiveSession } from '../src/voice/geminiLive.ts';
 import { buildGeminiSetupMessage, parseGeminiLiveMessage } from '../src/voice/geminiLive.ts';
-import { ADMIN_EMAIL, fakeGoogle, tempDir, testSetup } from './helpers.ts';
+import { ALLOWED_EMAIL, fakeGoogle, tempDir, testSetup } from './helpers.ts';
 
 test('parseGoogleServicesClientConfig matches package name and FcmHttpV1Sender signs RS256 JWT + prunes stale tokens', async () => {
   const dir = tempDir('fcm-test-');
@@ -85,17 +85,15 @@ test('parseGoogleServicesClientConfig matches package name and FcmHttpV1Sender s
   const sender = new FcmHttpV1Sender(saFile, { apiBase: 'https://fcm.test', fetchImpl: fakeFetch });
   const { config, db } = testSetup();
   upsertApp(db, TALK_BUDDY);
-  const uid = Number(db.prepare(`INSERT INTO users (name, email, created_at) VALUES ('Osvaldo', 'o@test', ?)`).run(Date.now()).lastInsertRowid);
-  upsertPushToken(db, uid, 'talkbuddy', 'good-tok');
-  upsertPushToken(db, uid, 'talkbuddy', 'stale-tok');
-  const req = createRequest(db, uid, 'talkbuddy', 'Add dark theme toggle');
+  upsertPushToken(db, 'talkbuddy', 'good-tok');
+  upsertPushToken(db, 'talkbuddy', 'stale-tok');
+  const req = createRequest(db, { appSlug: 'talkbuddy', text: 'Add dark theme toggle' });
   assert.ok(req.ok);
 
   const notifier = createPushNotifier(db, config, { sender, clientConfigResolver: () => parsed });
 
   // Default ringOnBuilt = true -> creates inbound voice_call and sends high-priority incoming_call push
   const r1 = await notifier.notifyRequestEvent({
-    userId: uid,
     appSlug: 'talkbuddy',
     requestId: req.request.id,
     event: 'built',
@@ -107,13 +105,12 @@ test('parseGoogleServicesClientConfig matches package name and FcmHttpV1Sender s
   assert.equal(getVoiceCall(db, r1.callId)?.direction, 'inbound');
   assert.equal(getVoiceCall(db, r1.callId)?.status, 'ringing');
   // Stale token was pruned automatically
-  assert.deepEqual(listPushTokens(db, uid, 'talkbuddy').map((t) => t.token), ['good-tok']);
+  assert.deepEqual(listPushTokens(db, 'talkbuddy').map((t) => t.token), ['good-tok']);
   assert.equal(fcmCalls, 2);
 
   // Turning ringOnBuilt = false -> sends silent build_ready notification without creating a voice_call
   saveBrainSettings(db, { ringOnBuilt: false });
   const r2 = await notifier.notifyRequestEvent({
-    userId: uid,
     appSlug: 'talkbuddy',
     requestId: req.request.id,
     event: 'built',
@@ -158,11 +155,9 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
   const { config, db } = testSetup();
   const voiceConfig = {
     ...config,
-    autoApprove: true,
     voice: { ...config.voice, geminiApiKey: 'test-gemini-key' },
   };
   upsertApp(db, TALK_BUDDY);
-  saveBrainSettings(db, { autoApprove: true });
 
   const google = await fakeGoogle();
   let wakes = 0;
@@ -211,7 +206,7 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
   const baseWs = `ws://127.0.0.1:${addr.port}`;
 
   try {
-    const idToken = await google.signIdToken({ sub: 'admin-sub', email: ADMIN_EMAIL, name: 'Osvaldo' });
+    const idToken = await google.signIdToken({ sub: 'owner-sub', email: ALLOWED_EMAIL, name: 'Osvaldo' });
     const login = await server.inject({
       method: 'POST',
       url: '/api/login/google',
@@ -268,7 +263,7 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(receivedAudio.some((b) => b.equals(micSample)));
 
-    // Gemini emits 24kHz audio + transcripts; unconfirmed submit_request must be rejected first
+    // Unconfirmed submit_request must be rejected first
     assert.match(liveOpts.instructions, /NEVER call submit_request in the same turn/i);
     const ttsSample = Buffer.from([99, 88, 77, 66]);
     liveOpts.onEvent({ type: 'audio', pcm: ttsSample });
@@ -286,7 +281,7 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.match(unconfirmedRes.error, /Confirmation required/i);
     assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 0);
 
-    // Once user confirms aloud with allow_core=true (admin), submit_request unlocks core and skips review
+    // Once owner confirms aloud with allow_core=true, submit_request unlocks core and queues immediately
     liveOpts.onEvent({ type: 'transcript', role: 'user', text: 'Sí, envíalo y autorizo tocar el core' });
     liveOpts.onEvent({
       type: 'tool_calls',
@@ -307,18 +302,15 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.equal(submitRes.ok, true);
     assert.equal(submitRes.status, 'approved');
 
-    // Verify request persisted in DB with core unlocked + skipReview
     const reqRow = getRequest(db, submitRes.requestId);
     assert.equal(reqRow?.text, 'Agrega un botón de modo lento al tutor');
     assert.equal(reqRow?.forced, true);
-    assert.equal(reqRow?.reviewOk, true);
 
-    // Simulate a discarded request and verify admin can force it directly via voice decide_request(action='force')
-    db.prepare(`UPDATE requests SET status = 'discarded', forced = 0, review_ok = 0, reason = 'Toca el núcleo.' WHERE id = ?`).run(
+    // Simulate a discarded request and verify owner can force it directly via voice decide_request(action='force')
+    db.prepare(`UPDATE requests SET status = 'discarded', forced = 0, reason = 'Toca el núcleo.' WHERE id = ?`).run(
       submitRes.requestId,
     );
     const discardedRing = await push.notifyRequestEvent({
-      userId: reqRow!.userId,
       appSlug: 'talkbuddy',
       requestId: submitRes.requestId,
       event: 'discarded',
@@ -345,9 +337,8 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.equal(forceRes.status, 'approved');
     const forcedRow = getRequest(db, submitRes.requestId)!;
     assert.equal(forcedRow.forced, true);
-    assert.equal(forcedRow.reviewOk, true);
     assert.match(forcedRow.text, /Comentarios extra: Usa un ícono de tortuga en la barra superior\./);
-    assert.match(forcedRow.log, /Forzada por el admin/);
+    assert.match(forcedRow.log, /Forzada por el dueño/);
 
     // Hang up cleanly and verify transcript saved
     const closed = new Promise<void>((resolve) => {
@@ -360,13 +351,13 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     assert.equal(savedCall?.status, 'ended');
     assert.ok(savedCall?.transcript.includes('Agrega un modo lento al tutor'));
 
-    // Also verify ring settings save via admin config
+    // Also verify ring settings save cleanly
     const savedBefore = getBrainSettings(db, voiceConfig);
     assert.equal(savedBefore.ringOnBuilt, true);
-    saveBrainSettings(db, { ringOnBuilt: false, ringOnReviewOrFail: false, geminiVoice: 'Aoede' });
+    saveBrainSettings(db, { ringOnBuilt: false, ringOnFail: false, geminiVoice: 'Aoede' });
     const savedAfter = getBrainSettings(db, voiceConfig);
     assert.equal(savedAfter.ringOnBuilt, false);
-    assert.equal(savedAfter.ringOnReviewOrFail, false);
+    assert.equal(savedAfter.ringOnFail, false);
     assert.equal(savedAfter.geminiVoice, 'Aoede');
 
     // Confirm unauthenticated WebSocket upgrade is rejected
@@ -380,14 +371,13 @@ test('Voice WebSocket bridges PCM audio over TCP/IP, executes submit_request + d
     });
     assert.equal(badStatus, 401);
     assert.ok(baseHttp.startsWith('http://'));
-    assert.equal(listRequests(db, { userId: reqRow!.userId!, appSlug: 'talkbuddy' }).length, 1);
+    assert.equal(listRequests(db, { appSlug: 'talkbuddy' }).length, 1);
   } finally {
     await server.close();
   }
 });
 
 test('voice session auto-hangs up cleanly when agent concludes with a farewell without calling end_call', async () => {
-  // Unit assertions for closing farewell detection
   assert.equal(isClosingFarewell('Perfecto, ya quedó enviado. ¡Hasta luego!'), true);
   assert.equal(isClosingFarewell('Listo, nos vemos pronto.'), true);
   assert.equal(isClosingFarewell('All set, goodbye!'), true);
@@ -419,16 +409,13 @@ test('voice session auto-hangs up cleanly when agent concludes with a farewell w
       db,
       config: voiceConfig,
       app: TALK_BUDDY,
-      userId: 1,
-      isAdmin: true,
-      submitRequest: async () => ({ ok: false, error: 'unused' }),
+      callerEmail: ALLOWED_EMAIL,
+      callerName: 'Osvaldo',
+      submitRequest: () => ({ ok: false, error: 'unused' }),
       connector: fakeConnector,
       farewellHangupDelayMs: 40,
     });
   });
-
-  // Ensure user 1 exists for voice_calls FK
-  db.prepare(`INSERT INTO users (id, name, email, created_at) VALUES (1, 'Osvaldo', ?, ?)`).run(ADMIN_EMAIL, Date.now());
 
   try {
     await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
@@ -450,7 +437,6 @@ test('voice session auto-hangs up cleanly when agent concludes with a farewell w
     assert.ok(liveOpts);
     const opts = liveOpts as GeminiLiveConnectOptions;
 
-    // Agent speaks a closing farewell and finishes turn without invoking end_call
     opts.onEvent({ type: 'transcript', role: 'agent', text: 'Listo, ya quedó enviado.' });
     opts.onEvent({ type: 'transcript', role: 'agent', text: '¡Hasta luego!' });
     opts.onEvent({ type: 'turn_complete' });

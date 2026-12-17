@@ -8,16 +8,13 @@ import type { App, Request, VoiceCall } from '../store.ts';
 import {
   appendLog,
   createVoiceCall,
-  decideRequest,
-  decideReview,
   discardRequestById,
   finishVoiceCall,
   forceRequest,
   getBrainSettings,
   getRequest,
-  getUser,
   getVoiceCall,
-  latestBuildFor,
+  latestBuild,
   listRequests,
   markVoiceCallAnswered,
   retryRequestById,
@@ -27,11 +24,10 @@ import type { GeminiLiveConnector, GeminiLiveSession, GeminiToolCall, GeminiTool
 import { connectGeminiLive } from './geminiLive.ts';
 
 export type SubmitRequestFn = (
-  uid: number,
   slug: string,
   text: string,
-  opts?: { allowCore?: boolean },
-) => Promise<{ ok: true; request: Request } | { ok: false; error: string }>;
+  opts?: { allowCore?: boolean; authorEmail?: string; authorName?: string },
+) => { ok: true; request: Request } | { ok: false; error: string };
 
 const CLOSING_FAREWELL_RE =
   /\b(hasta luego|hasta pronto|adi[oó]s|nos vemos|cu[ií]date|chao|chau|bye|goodbye|see you|talk to you later|que tengas (un )?(buen|excelente|bonito)|buen d[ií]a|buenas noches|cuelgo|colgando)\b/i;
@@ -46,8 +42,8 @@ export interface VoiceSessionDeps {
   db: Db;
   config: Config;
   app: App;
-  userId: number;
-  isAdmin: boolean;
+  callerEmail: string;
+  callerName: string;
   incomingCallId?: string;
   submitRequest: SubmitRequestFn;
   wakeWorker?: () => void;
@@ -59,23 +55,23 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   {
     name: 'submit_request',
     description:
-      'Submit a clear, concise feature request or bug fix for this app to Coordinating Brain ONLY AFTER you have summarized the exact change aloud to the user and the user explicitly confirmed it in a subsequent turn.',
+      'Submit a clear, concise feature request or bug fix for this app to Coordinating Brain ONLY AFTER you have summarized the exact change aloud to the owner and they explicitly confirmed it in a subsequent turn.',
     parameters: {
       type: 'object',
       properties: {
         text: {
           type: 'string',
-          description: 'Clean, actionable description of the change or bug fix to implement (16-280 characters, plain text, no markdown).',
+          description: 'Clean, actionable description of the change or bug fix to implement (plain text, no markdown).',
         },
         user_confirmed: {
           type: 'boolean',
           description:
-            'Must be true ONLY after you summarized the understood change aloud, asked the user to confirm, and the user explicitly replied yes.',
+            'Must be true ONLY after you summarized the understood change aloud, asked for confirmation, and the owner explicitly replied yes.',
         },
         allow_core: {
           type: 'boolean',
           description:
-            'Admin only. Set to true only when the admin explicitly confirms the change may modify protected core files, dependencies, or Android permissions and publish directly to main if tests pass.',
+            'Set to true only when the owner explicitly confirms the change may modify protected core files, dependencies, or Android permissions.',
         },
       },
       required: ['text', 'user_confirmed'],
@@ -83,7 +79,7 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   },
   {
     name: 'list_recent_requests',
-    description: 'List the user’s recent requests, their statuses, reasons, and latest APK version for this app.',
+    description: 'List recent requests, their statuses, reasons, and latest APK version for this app.',
     parameters: {
       type: 'object',
       properties: {},
@@ -91,7 +87,7 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   },
   {
     name: 'decide_request',
-    description: 'Take action on a pending, review, failed, or discarded request by ID when the user explicitly instructs you.',
+    description: 'Take action on a failed, discarded, or queued request by ID when the owner explicitly instructs you.',
     parameters: {
       type: 'object',
       properties: {
@@ -101,16 +97,16 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
         },
         action: {
           type: 'string',
-          enum: ['approve', 'retry', 'force', 'reject'],
-          description: 'Action to take on the request. Use force (admin only) to rerun a failed or discarded request with protected core unlocked and publish directly if tests pass.',
+          enum: ['retry', 'force', 'discard'],
+          description: 'Action to take on the request. Use force to rerun a failed or discarded request with protected core unlocked and optional extra notes.',
         },
         reason: {
           type: 'string',
-          description: 'Optional short reason when rejecting.',
+          description: 'Optional short reason when discarding.',
         },
         notes: {
           type: 'string',
-          description: 'Optional extra comments or clarifications from the admin to refine the request when using action="force".',
+          description: 'Optional extra comments or clarifications to refine the request when using action="force".',
         },
       },
       required: ['request_id', 'action'],
@@ -133,43 +129,38 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
 
 function buildInstructions(params: {
   appName: string;
-  userName: string;
-  isAdmin: boolean;
+  callerName: string;
   incomingCall: VoiceCall | null;
   incomingRequest: Request | null;
   latestVersion: number | null;
 }): string {
   const lines = [
     `You are Cerebro, the personal voice engineering assistant for ${params.appName}.`,
-    `You are speaking on a live phone call with ${params.userName || 'the user'}.`,
-    'Speak naturally, concisely, and warmly in the same language the user speaks (Spanish by default unless they speak English).',
+    `You are speaking on a live phone call with ${params.callerName || 'the owner'}.`,
+    'Speak naturally, concisely, and warmly in the same language they speak (Spanish by default unless they speak English).',
     'Keep each turn short (1-3 spoken sentences) — this is a phone call, never read markdown or bullet lists.',
-    'When the user wants a change, feature, or bug fix:',
+    'When they want a change, feature, or bug fix:',
     '1. If anything is unclear or ambiguous, ask brief clarifying question(s) until you fully understand what they want.',
-    '2. Before calling submit_request, summarize in 1-2 short spoken sentences the exact change you understood and explicitly ask the user to confirm (for example: "Entonces quieres que..., ¿lo entendí bien y lo envío así?").',
-    '3. STOP speaking and wait for the user to reply. NEVER call submit_request in the same turn you ask for confirmation.',
-    '4. If the user corrects or adds details, re-summarize the updated change and ask for confirmation again.',
-    '5. Only after the user explicitly confirms ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request with user_confirmed=true and a clean 16-280 character prompt.',
-    '6. Tell the user the resulting status (approved & building, held for review, or rejected with reason).',
-    ...(params.isAdmin
-      ? [
-          'The user is an admin. If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, main.dart, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
-          'If a previous request was discarded, rejected, or failed because it needed core access or clarification, explain why and offer to force it with decide_request(action="force", notes=...) so it incorporates any extra comments from the admin, unlocks the core, and publishes directly if tests pass.',
-        ]
-      : []),
+    '2. Before calling submit_request, summarize in 1-2 short spoken sentences the exact change you understood and explicitly ask them to confirm (for example: "Entonces quieres que..., ¿lo entendí bien y lo envío así?").',
+    '3. STOP speaking and wait for their reply. NEVER call submit_request in the same turn you ask for confirmation.',
+    '4. If they correct or add details, re-summarize the updated change and ask for confirmation again.',
+    '5. Only after they explicitly confirm ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request with user_confirmed=true and a clean actionable prompt.',
+    '6. Tell them the resulting status (queued for build or validation error).',
+    'If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, main.dart, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
+    'If a previous request was discarded or failed because it needed core access or clarification, explain why and offer to force it with decide_request(action="force", notes=...) so it incorporates any extra comments, unlocks the core, and publishes directly if tests pass.',
     'Always use list_recent_requests instead of guessing statuses or versions.',
     'Before calling any tool, say a few natural words like "Déjame enviarlo" or "Déjame revisar".',
-    'When the conversation reaches a goodbye or closing conclusion (for example the user says "gracias", "es todo", "nada más", "adiós", "nos vemos", "bye", or confirms they do not need anything else), ALWAYS say a brief farewell and immediately call end_call so the call hangs up automatically. Never leave the call open after saying goodbye.',
+    'When the conversation reaches a goodbye or closing conclusion (for example they say "gracias", "es todo", "nada más", "adiós", "nos vemos", "bye", or confirm they do not need anything else), ALWAYS say a brief farewell and immediately call end_call so the call hangs up automatically. Never leave the call open after saying goodbye.',
   ];
 
   if (params.latestVersion !== null) {
-    lines.push(`Latest available APK build for this user: v${params.latestVersion}.`);
+    lines.push(`Latest available APK build for ${params.appName}: v${params.latestVersion}.`);
   }
 
   if (params.incomingCall) {
     lines.push(
       '',
-      'THIS IS AN INBOUND CALL THAT YOU INITIATED TO UPDATE THE USER:',
+      'THIS IS AN INBOUND CALL THAT YOU INITIATED TO UPDATE THE OWNER:',
       `Trigger event: ${params.incomingCall.triggerEvent}`,
       `Reason: ${params.incomingCall.reason || 'Update available.'}`,
     );
@@ -182,7 +173,7 @@ function buildInstructions(params: {
       }
     }
     lines.push(
-      'Greet the user immediately, explain the update in 1-2 sentences, and ask if they want to take any action (download/test, retry, approve, discard, or submit a follow-up idea).',
+      'Greet them immediately, explain the update in 1-2 sentences, and ask if they want to take any action (download/test, retry, force with comments, discard, or submit a follow-up idea).',
     );
   }
 
@@ -190,7 +181,7 @@ function buildInstructions(params: {
 }
 
 export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessionDeps): Promise<void> {
-  const { db, config, app, userId, isAdmin, submitRequest, wakeWorker } = deps;
+  const { db, config, app, callerEmail, callerName, submitRequest, wakeWorker } = deps;
   const connector = deps.connector ?? connectGeminiLive;
   const settings = getBrainSettings(db, config);
 
@@ -209,7 +200,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   let call: VoiceCall | null = null;
   if (deps.incomingCallId) {
     const existing = getVoiceCall(db, deps.incomingCallId);
-    if (existing && existing.userId === userId && existing.appSlug === app.slug) {
+    if (existing && existing.appSlug === app.slug) {
       markVoiceCallAnswered(db, existing.id);
       call = getVoiceCall(db, existing.id);
     }
@@ -219,20 +210,17 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
     call = createVoiceCall(db, {
       id: crypto.randomUUID(),
       appSlug: app.slug,
-      userId,
       direction: 'outbound',
       triggerEvent: 'user_call',
       status: 'active',
     });
   }
 
-  const user = getUser(db, userId);
   const incomingRequest = call.requestId ? getRequest(db, call.requestId) : null;
-  const latest = latestBuildFor(db, app, userId);
+  const latest = latestBuild(db, app.slug);
   const instructions = buildInstructions({
     appName: app.name,
-    userName: user?.name ?? '',
-    isAdmin,
+    callerName,
     incomingCall: isInbound ? call : null,
     incomingRequest,
     latestVersion: latest?.versionCode ?? null,
@@ -274,8 +262,8 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
 
   async function executeTool(tc: GeminiToolCall): Promise<unknown> {
     if (tc.name === 'list_recent_requests') {
-      const recent = listRequests(db, { userId, appSlug: app.slug, limit: 5 });
-      const currentLatest = latestBuildFor(db, app, userId);
+      const recent = listRequests(db, { appSlug: app.slug, limit: 5 });
+      const currentLatest = latestBuild(db, app.slug);
       return {
         latestVersionCode: currentLatest?.versionCode ?? null,
         requests: recent.map((r) => ({
@@ -294,11 +282,11 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         return {
           ok: false,
           error:
-            'Confirmation required. Summarize the exact change aloud to the user, ask if you understood correctly, wait for their explicit confirmation, and only then call submit_request with user_confirmed=true.',
+            'Confirmation required. Summarize the exact change aloud, ask if you understood correctly, wait for explicit confirmation, and only then call submit_request with user_confirmed=true.',
         };
       }
-      const allowCore = isAdmin && tc.args.allow_core === true;
-      const res = await submitRequest(userId, app.slug, text, { allowCore });
+      const allowCore = tc.args.allow_core === true;
+      const res = submitRequest(app.slug, text, { allowCore, authorEmail: callerEmail, authorName: callerName });
       if (!res.ok) {
         sendJson({ type: 'tool_event', name: 'submit_request', ok: false, summary: res.error });
         return { ok: false, error: res.error };
@@ -327,44 +315,43 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
       if (!target || target.appSlug !== app.slug) {
         return { ok: false, error: 'Request not found for this app.' };
       }
-      if (!isAdmin && target.userId !== userId) {
-        return { ok: false, error: 'You can only decide your own requests.' };
-      }
-      if (action === 'approve') {
-        if (!isAdmin) return { ok: false, error: 'Only an admin can approve held requests.' };
-        const changed =
-          target.status === 'review'
-            ? decideReview(db, target.id, true)
-            : decideRequest(db, target.id, { approve: true });
-        if (changed) wakeWorker?.();
-        sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Approved #${target.id}` : 'Could not approve' });
-        return { ok: changed, status: changed ? 'approved' : target.status };
-      }
       if (action === 'retry') {
         const changed = retryRequestById(db, target.id);
         if (changed) wakeWorker?.();
-        sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Retrying #${target.id}` : 'Could not retry' });
+        sendJson({
+          type: 'tool_event',
+          name: 'decide_request',
+          ok: changed,
+          requestId: target.id,
+          summary: changed ? `Retrying #${target.id}` : 'Could not retry',
+        });
         return { ok: changed, status: changed ? 'approved' : target.status };
       }
       if (action === 'force') {
-        if (!isAdmin) return { ok: false, error: 'Only an admin can force requests with core unlocked.' };
         const notes = typeof tc.args.notes === 'string' ? tc.args.notes.trim() : '';
-        const changed = forceRequest(db, target.id, Date.now(), { skipReview: true, notes });
+        const changed = forceRequest(db, target.id, { notes });
         if (changed) {
           appendLog(db, target.id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
           wakeWorker?.();
         }
-        sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Forced #${target.id} (core unlocked)` : 'Could not force' });
+        sendJson({
+          type: 'tool_event',
+          name: 'decide_request',
+          ok: changed,
+          requestId: target.id,
+          summary: changed ? `Forced #${target.id} (core unlocked)` : 'Could not force',
+        });
         return { ok: changed, status: changed ? 'approved' : target.status };
       }
-      if (action === 'reject') {
-        const changed =
-          target.status === 'pending' && isAdmin
-            ? decideRequest(db, target.id, { approve: false, reason: reason || 'Rechazada por voz.' })
-            : target.status === 'review' && isAdmin
-              ? decideReview(db, target.id, false)
-              : discardRequestById(db, target.id, reason || 'Descartada por voz.');
-        sendJson({ type: 'tool_event', name: 'decide_request', ok: changed, requestId: target.id, summary: changed ? `Closed #${target.id}` : 'Could not close' });
+      if (action === 'discard' || action === 'reject') {
+        const changed = discardRequestById(db, target.id, reason || 'Descartada por voz.');
+        sendJson({
+          type: 'tool_event',
+          name: 'decide_request',
+          ok: changed,
+          requestId: target.id,
+          summary: changed ? `Closed #${target.id}` : 'Could not close',
+        });
         return { ok: changed };
       }
       return { ok: false, error: 'Unsupported action.' };
@@ -467,9 +454,9 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   });
 
   if (isInbound) {
-    gemini.sendText('The user just answered your incoming call. Greet them now and explain the update briefly.', true);
+    gemini.sendText('The owner just answered your incoming call. Greet them now and explain the update briefly.', true);
   } else {
-    gemini.sendText(`The user just called you about ${app.name}. Give a short 1-sentence greeting asking what they want to change or check.`, true);
+    gemini.sendText(`The owner just called you about ${app.name}. Give a short 1-sentence greeting asking what they want to change or check.`, true);
   }
 
   clientWs.on('message', (data, isBinary) => {

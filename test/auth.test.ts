@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { LOCKOUT_MS, MAX_FAILURES, consumeOAuthState, createOAuthState, recordFailure, retryAfterSeconds } from '../src/auth.ts';
-import { linkUserEmail, upsertGoogleUser } from '../src/store.ts';
+import {
+  LOCKOUT_MS,
+  MAX_FAILURES,
+  consumeOAuthState,
+  createDownloadToken,
+  createOAuthState,
+  createSession,
+  deleteSession,
+  getSession,
+  recordFailure,
+  retryAfterSeconds,
+  useDownloadToken,
+} from '../src/auth.ts';
+import { isAllowedEmail, loadConfig } from '../src/config.ts';
 import { fakeGoogle, makeRemoteApp, registerApp, testSetup } from './helpers.ts';
-
-const IDENTITY = { sub: 'g-1', email: 'ana@example.test', name: 'Ana' };
 
 function setup() {
   const { db } = testSetup();
@@ -42,33 +52,37 @@ test('the verifier rejects a token signed by another key', async () => {
   await assert.rejects(g.auth.verifier.verify(forged));
 });
 
-test('a new Google account becomes a user; the same subject finds it again', () => {
-  const db = setup();
-  const first = upsertGoogleUser(db, IDENTITY, false);
-  assert.ok(first.ok && first.created);
-  const again = upsertGoogleUser(db, { ...IDENTITY, email: 'ana2@example.test' }, false);
-  assert.ok(again.ok && !again.created && again.user.id === (first.ok ? first.user.id : -1));
-  assert.equal(again.ok && again.user.email, 'ana2@example.test');
+test('whitelist reads ALLOWED_EMAILS and falls back to ADMIN_EMAILS', () => {
+  const fromAllowed = loadConfig({ ALLOWED_EMAILS: 'Owner@Example.TEST, second@example.test' } as NodeJS.ProcessEnv);
+  assert.equal(isAllowedEmail(fromAllowed, 'owner@example.test'), true);
+  assert.equal(isAllowedEmail(fromAllowed, 'SECOND@example.test'), true);
+  assert.equal(isAllowedEmail(fromAllowed, 'other@example.test'), false);
+
+  const fromLegacy = loadConfig({ ADMIN_EMAILS: 'legacy@example.test' } as NodeJS.ProcessEnv);
+  assert.equal(isAllowedEmail(fromLegacy, 'legacy@example.test'), true);
+  assert.equal(isAllowedEmail(fromLegacy, 'owner@example.test'), false);
 });
 
-test('a legacy user is linked by email; an unlinked admin is refused instead of duplicated', () => {
+test('sessions store normalized email and name, expire, and can be deleted', () => {
   const db = setup();
-  db.prepare("INSERT INTO users (name, created_at) VALUES ('osvaldo', 0)").run();
-  const admin = { sub: 'g-admin', email: 'osvaldo@example.test', name: 'Osvaldo' };
-  assert.deepEqual(upsertGoogleUser(db, admin, true), { ok: false, error: 'admin-unlinked' });
-
-  linkUserEmail(db, 'osvaldo', 'Osvaldo@Example.test');
-  const linked = upsertGoogleUser(db, admin, true);
-  assert.ok(linked.ok && !linked.created);
-  assert.equal(linked.ok && linked.user.name, 'osvaldo');
-  assert.equal((db.prepare('SELECT count(*) AS n FROM users').get() as { n: number }).n, 1);
+  const now = 2_000_000;
+  const token = createSession(db, 'Owner@Example.test', 'Osvaldo', 1, now);
+  assert.deepEqual(getSession(db, token, now + 1000), { email: 'owner@example.test', name: 'Osvaldo' });
+  assert.equal(getSession(db, token, now + 2 * 24 * 60 * 60 * 1000), null);
+  deleteSession(db, token);
+  assert.equal(getSession(db, token, now + 1000), null);
 });
 
-test('a disabled user cannot sign in', () => {
+test('download tokens work once per app slug and expire', () => {
   const db = setup();
-  upsertGoogleUser(db, IDENTITY, false);
-  db.prepare('UPDATE users SET enabled = 0').run();
-  assert.deepEqual(upsertGoogleUser(db, IDENTITY, false), { ok: false, error: 'disabled' });
+  const now = 3_000_000;
+  const tok = createDownloadToken(db, 'demo', now);
+  assert.equal(useDownloadToken(db, tok, 'other', now + 1000), false);
+  assert.equal(useDownloadToken(db, tok, 'demo', now + 1000), true);
+  assert.equal(useDownloadToken(db, tok, 'demo', now + 2000), false);
+
+  const expired = createDownloadToken(db, 'demo', now);
+  assert.equal(useDownloadToken(db, expired, 'demo', now + 11 * 60 * 1000), false);
 });
 
 test(`after ${MAX_FAILURES} failures the IP waits until the window passes`, () => {
@@ -83,15 +97,15 @@ test(`after ${MAX_FAILURES} failures the IP waits until the window passes`, () =
 test('an OAuth state works once, only from the browser that started it, and expires', () => {
   const db = setup();
   const now = 5_000_000;
-  const a = createOAuthState(db, '/admin', null, now);
+  const a = createOAuthState(db, '/admin', now);
   assert.equal(consumeOAuthState(db, a.state, 'other-browser', now), null);
   assert.equal(consumeOAuthState(db, a.state, a.browserToken, now), null);
 
-  const b = createOAuthState(db, '/apks', 'demo', now);
+  const b = createOAuthState(db, '/admin', now);
   const ok = consumeOAuthState(db, b.state, b.browserToken, now + 1000);
-  assert.deepEqual(ok, { verifier: b.verifier, nonce: b.nonce, next: '/apks', appSlug: 'demo' });
+  assert.deepEqual(ok, { verifier: b.verifier, nonce: b.nonce, next: '/admin' });
   assert.equal(consumeOAuthState(db, b.state, b.browserToken, now + 2000), null);
 
-  const c = createOAuthState(db, '/apks', null, now);
+  const c = createOAuthState(db, '/admin', now);
   assert.equal(consumeOAuthState(db, c.state, c.browserToken, now + 11 * 60 * 1000), null);
 });

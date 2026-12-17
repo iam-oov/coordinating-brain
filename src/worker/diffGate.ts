@@ -1,11 +1,5 @@
 import { git } from './exec.ts';
 
-/**
- * Checks the AI's uncommitted changes before trusting them (midu's tuweb.dev
- * did the same): only allowed paths, a cap on changed lines, no binary files,
- * and no new line that touches keys, secrets or process/env access.
- */
-
 export const ALWAYS_FORBIDDEN: RegExp[] = [
   /(^|\/)android\//,
   /(^|\/)ios\//,
@@ -18,7 +12,6 @@ export const ALWAYS_FORBIDDEN: RegExp[] = [
   /\.(jks|keystore|p12|pem|key)$/i,
 ];
 
-/** Patterns no added line may contain. */
 export const FORBIDDEN_LINES: { label: string; pattern: RegExp }[] = [
   { label: 'una llave de Anthropic', pattern: /sk-ant-[A-Za-z0-9_-]{8,}/ },
   { label: 'una llave de Google', pattern: /AIza[0-9A-Za-z_-]{20,}/ },
@@ -62,7 +55,6 @@ export function isProtected(file: string, protectedPaths: string[]): boolean {
   return protectedPaths.some((p) => (p.endsWith('/') ? file.startsWith(p) : file === p));
 }
 
-/** Stages everything in [cwd] and checks the staged diff against HEAD. */
 export async function checkDiff(cwd: string, rules: GateRules): Promise<GateResult> {
   const { allowedPaths, protectedPaths = [], extraFiles = [], maxLines = DEFAULT_MAX_LINES } = rules;
   await git(cwd, 'add', '-A');

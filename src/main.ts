@@ -1,19 +1,25 @@
+import { JEEP_OBD2, TALK_BUDDY } from './apps.ts';
 import { loadConfig } from './config.ts';
 import { openDb } from './db.ts';
 import { createGoogleCodeExchange, createGoogleVerifier } from './google.ts';
 import type { GoogleAuth } from './google.ts';
 import { createPushNotifier } from './push/fcm.ts';
 import { buildServer } from './server.ts';
-import { requeueStuck } from './store.ts';
+import { listApps, requeueStuck, upsertApp } from './store.ts';
 import { DynamicAgentRunner } from './worker/dynamicRunner.ts';
 import { brainSecretPaths } from './worker/runner.ts';
-import { createAnthropicSafetyClassifier } from './worker/safetyClassifier.ts';
 import { DirectSandbox, SystemdSandbox } from './worker/sandbox.ts';
 import type { WorkerHandle } from './worker/worker.ts';
 import { startWorker } from './worker/worker.ts';
 
 const config = loadConfig();
 const db = openDb(config.dbPath);
+
+if (listApps(db).length === 0) {
+  upsertApp(db, JEEP_OBD2);
+  upsertApp(db, TALK_BUDDY);
+  console.log('Registered default apps: jeep-obd2, talkbuddy.');
+}
 
 const requeued = requeueStuck(db);
 if (requeued) console.log(`${requeued} request(s) left running by a previous crash were queued again.`);
@@ -29,7 +35,7 @@ if (webClientId && webClientSecret) {
 } else {
   console.warn('GOOGLE_WEB_CLIENT_ID or GOOGLE_WEB_CLIENT_SECRET is missing: sign-in is disabled.');
 }
-if (config.adminEmails.length === 0) console.warn('ADMIN_EMAILS is empty: nobody can open /admin.');
+if (config.allowedEmails.length === 0) console.warn('ALLOWED_EMAILS is empty: nobody can sign in.');
 
 const apiKey = process.env.ANTHROPIC_API_KEY ?? '';
 const push = createPushNotifier(db, config);
@@ -48,8 +54,7 @@ if (config.workerEnabled && !config.sandbox) {
   );
 }
 
-const safetyClassifier = createAnthropicSafetyClassifier(apiKey, config.classifierModel);
-const server = buildServer({ config, db, google, safetyClassifier, push, wakeWorker: () => worker?.wake() });
+const server = buildServer({ config, db, google, push, wakeWorker: () => worker?.wake() });
 await server.listen({ port: config.port, host: config.host });
 console.log(
   `coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'}, push ${push.enabled ? 'fcm' : 'off'}, voice ${config.voice.geminiApiKey ? 'gemini-live' : 'off'})`,
