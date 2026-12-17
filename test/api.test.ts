@@ -426,6 +426,12 @@ test('admin console: app filtering, favorites, history filters and pagination, f
   assert.equal(done.match(/class="req-row"/g)?.length, 10);
   assert.match(done, /Showing 10 of 12/);
   assert.match(done, /href="\/admin\?box=done&amp;shown=20"/);
+  assert.match(done, /Failed<span class="count bad">4<\/span>/);
+
+  const failedBox = (await s.server.inject({ method: 'GET', url: '/admin?box=failed', headers: { cookie } })).body;
+  assert.match(failedBox, /aria-current="true">Failed<span class="count bad">4<\/span>/);
+  assert.equal(failedBox.match(/class="req-row"/g)?.length, 4);
+
   const failed = (await s.server.inject({ method: 'GET', url: '/admin?hist=failed', headers: { cookie } })).body;
   assert.match(failed, /aria-current="true">Done<\/a>/);
   assert.match(failed, /aria-current="true">Failed<\/a>/);

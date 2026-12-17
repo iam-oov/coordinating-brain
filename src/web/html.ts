@@ -251,6 +251,7 @@ button.small, .button.small { min-height:40px; padding:0 14px; font-size:.9rem; 
 .meter.wide { width:100%; height:8px; }
 .admin .count { font-size:.75rem; font-weight:700; line-height:1.5; padding:0 6px; border-radius:6px; background:var(--node); color:#17231c; }
 .admin .count.quiet { background:color-mix(in srgb, var(--branch) 16%, transparent); color:var(--branch); }
+.admin .count.bad { background:color-mix(in srgb, var(--bad) 18%, transparent); color:var(--bad); }
 .admin-main { max-width:1440px; margin:0 auto; }
 .status.running, .status.approved { color:var(--branch); }
 

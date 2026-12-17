@@ -513,7 +513,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   });
 
   type AdminView = 'inbox' | 'builds' | 'settings';
-  type AdminBox = 'building' | 'done';
+  type AdminBox = 'building' | 'failed' | 'done';
 
   const ADMIN_VIEWS: { key: AdminView; label: string }[] = [
     { key: 'inbox', label: 'Inbox' },
@@ -522,6 +522,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   ];
   const BOXES: { key: AdminBox; label: string; statuses: RequestStatus[] }[] = [
     { key: 'building', label: 'Building', statuses: ['approved', 'running'] },
+    { key: 'failed', label: 'Failed', statuses: ['failed'] },
     { key: 'done', label: 'Done', statuses: ['built', 'failed', 'discarded'] },
   ];
   const HISTORY_FILTERS: { key: string; label: string; statuses: RequestStatus[] }[] = [
@@ -596,6 +597,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     const appSlug = draft ? undefined : current?.slug;
     const view = draft ? 'inbox' : (ADMIN_VIEWS.find((v) => v.key === query.view)?.key ?? 'inbox');
     const building = countRequests(db, { appSlug, statuses: BOXES[0].statuses });
+    const failedCount = countRequests(db, { appSlug, statuses: ['failed'] });
     const settings = getBrainSettings(db, config);
     const usage = getUsageSummary(db, config);
     const shell: AdminShell = { view, appSlug, apps, buildingBy, buildingCount: building, settings, usage };
@@ -604,9 +606,10 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     if (view === 'settings') return adminPage('Settings · Cerebro', shell, adminSettingsView(settings, usage, apps, query.saved === '1'));
 
     const box = pickBox(query, building);
+    const activeBox = BOXES.find((b) => b.key === box)!;
     const histFilter = HISTORY_FILTERS.find((f) => f.key === query.hist) ?? HISTORY_FILTERS[0];
     const shown = Math.min(Math.max(Number(query.shown) || HISTORY_PAGE, HISTORY_PAGE), 500);
-    const statuses = box === 'done' ? histFilter.statuses : BOXES[0].statuses;
+    const statuses = box === 'done' ? histFilter.statuses : activeBox.statuses;
     const total = countRequests(db, { appSlug, statuses });
     const items = listRequests(db, { appSlug, statuses, limit: box === 'done' ? shown : 100 });
     const picked = Number(query.id) ? getRequest(db, Number(query.id)) : null;
@@ -618,7 +621,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
       shown: box === 'done' && shown > HISTORY_PAGE ? shown : undefined,
     };
     const refresh = countRequests(db, { statuses: BOXES[0].statuses }) > 0 ? ADMIN_REFRESH_SEC : undefined;
-    const composerOpen = Boolean(draft) || (items.length === 0 && building === 0);
+    const composerOpen = Boolean(draft) || (box !== 'failed' && items.length === 0 && building === 0);
 
     return adminPage(
       selected ? `#${selected.id} · Cerebro` : 'Console · Cerebro',
@@ -628,7 +631,11 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
           ${apps.length ? composerPanel(apps, draft?.appSlug ?? appSlug ?? apps[0].slug, composerOpen, draft) : ''}
           <nav class="seg" aria-label="Filter requests">${BOXES.map(
             (b) => html`<a href="${adminHref({ app: appSlug, box: b.key })}" aria-current="${b.key === box ? 'true' : 'false'}">${b.label}${
-              b.key === 'building' && building ? html`<span class="count quiet">${building}</span>` : ''
+              b.key === 'building' && building
+                ? html`<span class="count quiet">${building}</span>`
+                : b.key === 'failed' && failedCount
+                  ? html`<span class="count bad">${failedCount}</span>`
+                  : ''
             }</a>`,
           )}</nav>
           ${box === 'done'
@@ -638,7 +645,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
             : ''}
           ${items.length
             ? html`<ul class="req-list">${items.map((r) => inboxRow(r, adminHref({ ...link, id: r.id }), r.id === selected?.id))}</ul>`
-            : html`<p class="list-empty">${box === 'building' ? 'Nothing is queued or building.' : 'No finished requests yet.'}</p>`}
+            : html`<p class="list-empty">${box === 'building' ? 'Nothing is queued or building.' : box === 'failed' ? 'No failed requests.' : 'No finished requests yet.'}</p>`}
           ${box === 'done' && items.length < total
             ? html`<div class="more-row"><span>Showing ${items.length} of ${total}</span>
                 <a class="button secondary small" href="${adminHref({ ...link, shown: shown + HISTORY_PAGE })}">${ICONS.more}Show older</a></div>`
@@ -653,8 +660,8 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
           </a>
         </section>
         <article class="inbox-pane" aria-label="${selected ? `Request ${selected.id}` : 'No request selected'}">
-          <a class="pane-back" href="${adminHref(link)}">${ICONS.arrowLeft}${BOXES.find((b) => b.key === box)!.label}</a>
-          ${selected ? requestPane(selected) : html`<div class="pane-empty">${ICONS.check}<p>${box === 'building' ? 'Nothing is queued or building.' : 'Nothing here yet. Send a new idea on the left.'}</p></div>`}
+          <a class="pane-back" href="${adminHref(link)}">${ICONS.arrowLeft}${activeBox.label}</a>
+          ${selected ? requestPane(selected) : html`<div class="pane-empty">${ICONS.check}<p>${box === 'building' ? 'Nothing is queued or building.' : box === 'failed' ? 'No failed requests.' : 'Nothing here yet. Send a new idea on the left.'}</p></div>`}
         </article>
       </div>`,
       refresh,
