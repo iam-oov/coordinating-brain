@@ -5,7 +5,7 @@ import { createGoogleCodeExchange, createGoogleVerifier } from './google.ts';
 import type { GoogleAuth } from './google.ts';
 import { createPushNotifier } from './push/fcm.ts';
 import { buildServer } from './server.ts';
-import { listApps, requeueStuck, upsertApp } from './store.ts';
+import { requeueStuck, upsertApp } from './store.ts';
 import { DynamicAgentRunner } from './worker/dynamicRunner.ts';
 import { brainSecretPaths } from './worker/runner.ts';
 import { DirectSandbox, SystemdSandbox } from './worker/sandbox.ts';
@@ -15,11 +15,8 @@ import { startWorker } from './worker/worker.ts';
 const config = loadConfig();
 const db = openDb(config.dbPath);
 
-if (listApps(db).length === 0) {
-  upsertApp(db, JEEP_OBD2);
-  upsertApp(db, TALK_BUDDY);
-  console.log('Registered default apps: jeep-obd2, talkbuddy.');
-}
+upsertApp(db, JEEP_OBD2);
+upsertApp(db, TALK_BUDDY);
 
 const requeued = requeueStuck(db);
 if (requeued) console.log(`${requeued} request(s) left running by a previous crash were queued again.`);

@@ -7,7 +7,7 @@ export const JEEP_OBD2: App = {
   branch: 'main',
   appDir: '',
   allowedPaths: ['lib/', 'test/', 'assets/'],
-  protectedPaths: ['lib/core/', 'test/core/', 'lib/main.dart'],
+  protectedPaths: ['lib/core/', 'test/core/'],
   prepareCmd: 'flutter pub get',
   testCmd: 'flutter analyze --no-pub --no-fatal-infos && flutter test --no-pub',
   buildCmd: 'flutter build apk --release --target-platform android-arm64',
@@ -21,7 +21,7 @@ export const TALK_BUDDY: App = {
   branch: 'main',
   appDir: 'app',
   allowedPaths: ['app/lib/', 'app/test/', 'app/assets/'],
-  protectedPaths: ['app/lib/core/', 'app/test/core/', 'app/lib/main.dart'],
+  protectedPaths: ['app/lib/core/', 'app/test/core/'],
   prepareCmd: 'flutter pub get',
   testCmd: 'flutter analyze --no-pub --no-fatal-infos && flutter test --no-pub',
   buildCmd:

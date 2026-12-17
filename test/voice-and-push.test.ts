@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import WebSocket from 'ws';
 
-import { TALK_BUDDY } from '../src/apps.ts';
+import { JEEP_OBD2, TALK_BUDDY } from '../src/apps.ts';
 import { FcmHttpV1Sender, createPushNotifier, parseGoogleServicesClientConfig } from '../src/push/fcm.ts';
 import { buildServer } from '../src/server.ts';
 import {
@@ -445,6 +445,81 @@ test('voice session auto-hangs up cleanly when agent concludes with a farewell w
     assert.equal(geminiClosed, true);
     const endedEv = events.find((e) => e.type === 'ended') as { reason?: string } | undefined;
     assert.equal(endedEv?.reason, 'farewell');
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
+
+test('voice session auto-hangs up after confirming a submitted request even without end_call, and main.dart is not protected', async () => {
+  assert.ok(!TALK_BUDDY.protectedPaths.includes('app/lib/main.dart'));
+  assert.ok(!JEEP_OBD2.protectedPaths.includes('lib/main.dart'));
+
+  const { config, db } = testSetup();
+  const voiceConfig = { ...config, voice: { ...config.voice, geminiApiKey: 'fake-key' } };
+  upsertApp(db, TALK_BUDDY);
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+
+  let liveOpts: GeminiLiveConnectOptions | null = null;
+  let geminiClosed = false;
+  const fakeConnector = async (opts: GeminiLiveConnectOptions): Promise<GeminiLiveSession> => {
+    liveOpts = opts;
+    return {
+      sendAudio() {},
+      sendText() {},
+      sendToolResults() {},
+      close() {
+        geminiClosed = true;
+      },
+    };
+  };
+
+  wss.on('connection', (ws) => {
+    void runVoiceCallSession(ws, {
+      db,
+      config: voiceConfig,
+      app: TALK_BUDDY,
+      callerEmail: ALLOWED_EMAIL,
+      callerName: 'Osvaldo',
+      submitRequest: (slug, text) => createRequest(db, { appSlug: slug, text }),
+      connector: fakeConnector,
+      farewellHangupDelayMs: 40,
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const addr = wss.address();
+    assert.ok(addr && typeof addr === 'object');
+    const client = new WebSocket(`ws://127.0.0.1:${addr.port}`);
+    const events: Array<Record<string, unknown>> = [];
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      client.on('error', reject);
+      client.on('message', (data) => {
+        const parsed = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+        events.push(parsed);
+        if (parsed.type === 'ready') resolve();
+      });
+    });
+    const closedPromise = new Promise<void>((resolve) => client.once('close', () => resolve()));
+
+    await readyPromise;
+    const opts = liveOpts!;
+    assert.match(opts.instructions, /Once submit_request succeeds, confirm in 1 short sentence.*call end_call/i);
+
+    // Agent submits the request, confirms without calling end_call or saying a farewell keyword, and completes its turn
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 'tc-1', name: 'submit_request', args: { text: 'Cambiar el color principal a azul', user_confirmed: true } }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    opts.onEvent({ type: 'transcript', role: 'agent', text: 'Listo, tu solicitud ya quedó en cola.' });
+    opts.onEvent({ type: 'turn_complete' });
+
+    await closedPromise;
+    assert.equal(geminiClosed, true);
+    const endedEv = events.find((e) => e.type === 'ended') as { reason?: string } | undefined;
+    assert.equal(endedEv?.reason, 'request_submitted');
   } finally {
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   }

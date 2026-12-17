@@ -145,8 +145,8 @@ function buildInstructions(params: {
     '3. STOP speaking and wait for their reply. NEVER call submit_request in the same turn you ask for confirmation.',
     '4. If they correct or add details, re-summarize the updated change and ask for confirmation again.',
     '5. Only after they explicitly confirm ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request with user_confirmed=true and a clean actionable prompt.',
-    '6. Tell them the resulting status (queued for build or validation error).',
-    'If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, main.dart, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
+    '6. Once submit_request succeeds, confirm in 1 short sentence that it was queued, say a brief natural goodbye, and immediately call end_call — do not ask if they need anything else. If submit_request fails validation, explain why briefly.',
+    'If a requested change clearly touches protected core areas (sign-in, Cerebro mailbox/voice, dependencies, or Android permissions), ask during confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
     'If a previous request was discarded or failed because it needed core access or clarification, explain why and offer to force it with decide_request(action="force", notes=...) so it incorporates any extra comments, unlocks the core, and publishes directly if tests pass.',
     'Always use list_recent_requests instead of guessing statuses or versions.',
     'Before calling any tool, say a few natural words like "Déjame enviarlo" or "Déjame revisar".',
@@ -231,6 +231,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   let gemini: GeminiLiveSession | null = null;
   let hangupTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingHangupReason: string | null = null;
+  let hangupAfterTurnReason: string | null = null;
   let currentAgentTurn = '';
   let interruptedThisTurn = false;
   const farewellDelayMs = deps.farewellHangupDelayMs ?? 1400;
@@ -291,6 +292,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         sendJson({ type: 'tool_event', name: 'submit_request', ok: false, summary: res.error });
         return { ok: false, error: res.error };
       }
+      hangupAfterTurnReason = 'request_submitted';
       sendJson({
         type: 'tool_event',
         name: 'submit_request',
@@ -387,6 +389,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           if (ev.role === 'agent') {
             currentAgentTurn = currentAgentTurn ? `${currentAgentTurn} ${ev.text}` : ev.text;
           } else {
+            hangupAfterTurnReason = null;
             cancelAutoHangup();
           }
           sendJson({ type: 'transcript', role: ev.role, text: ev.text });
@@ -395,6 +398,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         if (ev.type === 'interrupted') {
           interruptedThisTurn = true;
           currentAgentTurn = '';
+          hangupAfterTurnReason = null;
           cancelAutoHangup();
           sendJson({ type: 'interrupted' });
           return;
@@ -407,6 +411,10 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           sendJson({ type: 'turn_complete' });
           if (pendingHangupReason) {
             scheduleHangup(pendingHangupReason, Math.min(farewellDelayMs, 1200));
+          } else if (!wasInterrupted && hangupAfterTurnReason) {
+            const reason = hangupAfterTurnReason;
+            hangupAfterTurnReason = null;
+            scheduleHangup(reason, farewellDelayMs);
           } else if (!wasInterrupted && isClosingFarewell(spoken)) {
             scheduleHangup('farewell', farewellDelayMs);
           }
