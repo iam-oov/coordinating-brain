@@ -1,4 +1,10 @@
 import type { AgentKind, AgyConfig, Config } from './config.ts';
+import {
+  allowedAgyModels,
+  allowedClaudeModels,
+  allowedGeminiLiveModels,
+  allowedGeminiVoices,
+} from './config.ts';
 import type { Db } from './db.ts';
 import { tx } from './db.ts';
 import { validateRequestText } from './worker/moderation.ts';
@@ -470,17 +476,26 @@ function deleteRawSetting(db: Db, key: string): void {
   db.prepare('DELETE FROM settings WHERE key = ?').run(key);
 }
 
+function allowedOrDefault(value: string | null, allowed: readonly string[], fallback: string): string {
+  const clean = value?.trim() ?? '';
+  return clean && allowed.includes(clean) ? clean : fallback;
+}
+
 export function getBrainSettings(db: Db, config: Config): BrainSettings {
   const agentRaw = readRawSetting(db, 'agent');
-  const claudeModel = readRawSetting(db, 'claude_model') || config.claude.model;
+  const claudeModel = allowedOrDefault(readRawSetting(db, 'claude_model'), allowedClaudeModels(config), config.claude.model);
   const claudeBudgetRaw = readRawSetting(db, 'claude_max_budget_usd');
-  const agyModel = readRawSetting(db, 'agy_model') || config.agy.model;
+  const agyModel = allowedOrDefault(readRawSetting(db, 'agy_model'), allowedAgyModels(config), config.agy.model);
   const agyEffortRaw = readRawSetting(db, 'agy_effort');
   const monthlyBudgetRaw = readRawSetting(db, 'monthly_budget_usd');
   const ringOnBuiltRaw = readRawSetting(db, 'ring_on_built');
   const ringOnFailRaw = readRawSetting(db, 'ring_on_fail');
-  const geminiLiveModel = readRawSetting(db, 'gemini_live_model') || config.voice.model;
-  const geminiVoice = readRawSetting(db, 'gemini_voice') || config.voice.voice;
+  const geminiLiveModel = allowedOrDefault(
+    readRawSetting(db, 'gemini_live_model'),
+    allowedGeminiLiveModels(config),
+    config.voice.model,
+  );
+  const geminiVoice = allowedOrDefault(readRawSetting(db, 'gemini_voice'), allowedGeminiVoices(config), config.voice.voice);
 
   const agent: AgentKind = agentRaw === 'agy' ? 'agy' : agentRaw === 'claude' ? 'claude' : config.defaultAgent;
   const agyEffort: AgyConfig['effort'] =
@@ -564,11 +579,13 @@ export function resolveAppSettings(db: Db, config: Config, slug: string): Effect
   const global = getBrainSettings(db, config);
   const ov = getAppSettingsOverride(db, slug);
   const agent = ov.agent ?? global.agent;
+  const validClaudeModel = ov.model && allowedClaudeModels(config).includes(ov.model) ? ov.model : null;
+  const validAgyModel = ov.model && allowedAgyModels(config).includes(ov.model) ? ov.model : null;
   return {
     agent,
-    claudeModel: agent === 'claude' && ov.model ? ov.model : global.claudeModel,
+    claudeModel: agent === 'claude' && validClaudeModel ? validClaudeModel : global.claudeModel,
     claudeMaxBudgetUsd: global.claudeMaxBudgetUsd,
-    agyModel: agent === 'agy' && ov.model ? ov.model : global.agyModel,
+    agyModel: agent === 'agy' && validAgyModel ? validAgyModel : global.agyModel,
     agyEffort: global.agyEffort,
   };
 }

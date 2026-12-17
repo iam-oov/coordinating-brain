@@ -6,7 +6,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { WebSocketServer } from 'ws';
 
 import type { AgentKind, AgyConfig, Config } from './config.ts';
-import { isAllowedEmail } from './config.ts';
+import {
+  allowedAgyModels,
+  allowedClaudeModels,
+  allowedGeminiLiveModels,
+  allowedGeminiVoices,
+  isAllowedEmail,
+} from './config.ts';
 import type { Db } from './db.ts';
 import type { Session } from './auth.ts';
 import {
@@ -66,6 +72,7 @@ import {
   page,
   parseLog,
   plainText,
+  raw,
   richText,
   splitRuns,
   timeTag,
@@ -903,16 +910,16 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   ) {
     const pct =
       usage.monthlyBudgetUsd > 0 ? Math.min(100, Math.round((usage.monthCostUsd / usage.monthlyBudgetUsd) * 100)) : 0;
-    const claudeModels = ['claude-opus-5-5', 'claude-sonnet-5-5'];
-    const agyModels = [
-      'gemini-4-neon-high',
-      'gemini-4-neon-medium',
-      'gemini-4-carbon-high',
-      'claude-opus-5-5-high',
-      'claude-sonnet-5-5-high',
-    ];
+    const claudeModels = allowedClaudeModels(config);
+    const agyModels = allowedAgyModels(config);
+    const geminiLiveModels = allowedGeminiLiveModels(config);
     const efforts: AgyConfig['effort'][] = ['low', 'medium', 'high', 'xhigh'];
-    const geminiVoices = ['Charon', 'Kore', 'Puck', 'Fenrir', 'Aoede'];
+    const geminiVoices = allowedGeminiVoices(config);
+    const overrideConfigJson = JSON.stringify({
+      defaultAgent: settings.agent,
+      defaults: { claude: settings.claudeModel, agy: settings.agyModel },
+      models: { claude: claudeModels, agy: agyModels },
+    }).replaceAll('<', '\\u003c');
     const option = (value: string, label: string, selected: boolean) =>
       html`<option value="${value}" ${selected ? 'selected' : ''}>${label}</option>`;
     const breakdown = (title: string, rows: { key: string; runs: number; costUsd: number }[]) =>
@@ -955,8 +962,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
           </fieldset>
           <div class="form-grid agent-fields claude-only">
             <label>Model
-              <input name="claudeModel" list="claude-models" value="${settings.claudeModel}">
-              <datalist id="claude-models">${claudeModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+              <select name="claudeModel">${claudeModels.map((m) => option(m, m, settings.claudeModel === m))}</select>
             </label>
             <label>Max USD per run
               <input name="claudeMaxBudgetUsd" type="number" step="0.5" min="0.5" value="${settings.claudeMaxBudgetUsd}">
@@ -964,8 +970,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
           </div>
           <div class="form-grid agent-fields agy-only">
             <label>Model
-              <input name="agyModel" list="agy-models" value="${settings.agyModel}">
-              <datalist id="agy-models">${agyModels.map((m) => html`<option value="${m}"></option>`)}</datalist>
+              <select name="agyModel">${agyModels.map((m) => option(m, m, settings.agyModel === m))}</select>
             </label>
             <label>Effort
               <select name="agyEffort">${efforts.map((e) => option(e, e, settings.agyEffort === e))}</select>
@@ -1005,7 +1010,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
               </select>
             </label>
             <label>Gemini Live model
-              <input name="geminiLiveModel" value="${settings.geminiLiveModel}">
+              <select name="geminiLiveModel">${geminiLiveModels.map((m) => option(m, m, settings.geminiLiveModel === m))}</select>
             </label>
             <label>Gemini voice
               <select name="geminiVoice">${geminiVoices.map((v) => option(v, v, settings.geminiVoice === v))}</select>
@@ -1023,21 +1028,28 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
             <div class="overrides">${apps.map((a) => {
               const ov = getAppSettingsOverride(db, a.slug);
               const eff = resolveAppSettings(db, config, a.slug);
+              const rowModels = eff.agent === 'agy' ? agyModels : claudeModels;
+              const inheritedModel = eff.agent === 'agy' ? settings.agyModel : settings.claudeModel;
+              const selectedOverrideModel = ov.model && rowModels.includes(ov.model) ? ov.model : '';
               return html`<form method="post" action="/admin/apps/${encodeURIComponent(a.slug)}/config" class="ov-row">
                 <div class="ov-app"><span class="app-icon">${appPage(a.slug)?.icon ?? ICONS.apps}</span><span><strong>${a.name}</strong><span class="ov-now">Now: ${eff.agent} · ${eff.agent === 'agy' ? eff.agyModel : eff.claudeModel}</span></span></div>
                 <label>Agent
-                  <select name="agent">
+                  <select name="agent" data-ov-agent>
                     ${option('', `Inherit (${settings.agent})`, !ov.agent)}
                     ${option('claude', 'claude', ov.agent === 'claude')}
                     ${option('agy', 'agy', ov.agent === 'agy')}
                   </select>
                 </label>
                 <label>Model override
-                  <input name="model" placeholder="${eff.agent === 'agy' ? eff.agyModel : eff.claudeModel}" value="${ov.model ?? ''}">
+                  <select name="model" data-ov-model>
+                    ${option('', `Inherit (${inheritedModel})`, !selectedOverrideModel)}
+                    ${rowModels.map((m) => option(m, m, selectedOverrideModel === m))}
+                  </select>
                 </label>
                 <button type="submit" class="secondary">Save ${a.name}</button>
               </form>`;
             })}</div>
+            ${raw(`<script>(function(){var cfg=${overrideConfigJson};document.querySelectorAll('.ov-row').forEach(function(row){var agentEl=row.querySelector('[data-ov-agent]');var modelEl=row.querySelector('[data-ov-model]');if(!agentEl||!modelEl)return;agentEl.addEventListener('change',function(){var eff=agentEl.value||cfg.defaultAgent;var list=cfg.models[eff]||[];var prev=modelEl.value;modelEl.textContent='';var inh=document.createElement('option');inh.value='';inh.textContent='Inherit ('+(cfg.defaults[eff]||'')+')';modelEl.appendChild(inh);list.forEach(function(m){var o=document.createElement('option');o.value=m;o.textContent=m;modelEl.appendChild(o);});modelEl.value=list.indexOf(prev)!==-1?prev:'';});});})();</script>`)}
           </section>`
         : ''}
       ${footer()}
@@ -1074,6 +1086,10 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   app.post('/admin/config', async (req, reply) => {
     if (!webSession(req)) return reply.code(403).send('Forbidden');
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const pickAllowed = (value: unknown, allowed: readonly string[]): string | undefined => {
+      const clean = typeof value === 'string' ? value.trim() : '';
+      return clean && allowed.includes(clean) ? clean : undefined;
+    };
     const agent: AgentKind | undefined = body.agent === 'agy' ? 'agy' : body.agent === 'claude' ? 'claude' : undefined;
     const effortRaw = String(body.agyEffort ?? '');
     const agyEffort: AgyConfig['effort'] | undefined =
@@ -1088,15 +1104,15 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     const ringOnFailRaw = body.ringOnFail ?? body.ringOnReviewOrFail;
     saveBrainSettings(db, {
       agent,
-      claudeModel: typeof body.claudeModel === 'string' ? body.claudeModel : undefined,
+      claudeModel: pickAllowed(body.claudeModel, allowedClaudeModels(config)),
       claudeMaxBudgetUsd: body.claudeMaxBudgetUsd !== undefined ? Number(body.claudeMaxBudgetUsd) : undefined,
-      agyModel: typeof body.agyModel === 'string' ? body.agyModel : undefined,
+      agyModel: pickAllowed(body.agyModel, allowedAgyModels(config)),
       agyEffort,
       monthlyBudgetUsd: body.monthlyBudgetUsd !== undefined ? Number(body.monthlyBudgetUsd) : undefined,
       ringOnBuilt: body.ringOnBuilt === '1' ? true : body.ringOnBuilt === '0' ? false : undefined,
       ringOnFail: ringOnFailRaw === '1' ? true : ringOnFailRaw === '0' ? false : undefined,
-      geminiLiveModel: typeof body.geminiLiveModel === 'string' ? body.geminiLiveModel : undefined,
-      geminiVoice: typeof body.geminiVoice === 'string' ? body.geminiVoice : undefined,
+      geminiLiveModel: pickAllowed(body.geminiLiveModel, allowedGeminiLiveModels(config)),
+      geminiVoice: pickAllowed(body.geminiVoice, allowedGeminiVoices(config)),
     });
     return reply.redirect('/admin?view=settings&saved=1#config', 303);
   });
@@ -1105,7 +1121,10 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     if (!webSession(req)) return reply.code(403).send('Forbidden');
     const body = (req.body ?? {}) as Record<string, unknown>;
     const agent = body.agent === 'agy' ? 'agy' : body.agent === 'claude' ? 'claude' : null;
-    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
+    const effectiveAgent = agent ?? getBrainSettings(db, config).agent;
+    const allowedModels = effectiveAgent === 'agy' ? allowedAgyModels(config) : allowedClaudeModels(config);
+    const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+    const model = rawModel && allowedModels.includes(rawModel) ? rawModel : null;
     saveAppSettingsOverride(db, req.params.slug, { agent, model });
     return reply.redirect('/admin?view=settings&saved=1#config', 303);
   });

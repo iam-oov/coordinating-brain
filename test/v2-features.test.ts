@@ -48,16 +48,40 @@ test('Console config dashboard saves global & per-app settings and displays usag
     method: 'POST',
     url: '/admin/config',
     headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
-    payload: 'agent=agy&claudeModel=claude-sonnet-5-5&claudeMaxBudgetUsd=4&agyModel=gemini-4-neon-medium&agyEffort=medium&monthlyBudgetUsd=80&ringOnBuilt=1&ringOnFail=0',
+    payload: 'agent=agy&claudeModel=claude-sonnet-5-5&claudeMaxBudgetUsd=4&agyModel=gemini-4-carbon-high&agyEffort=medium&monthlyBudgetUsd=80&ringOnBuilt=1&ringOnFail=0',
   });
   assert.equal(postGlobal.statusCode, 303);
 
   const saved = getBrainSettings(db, config);
   assert.equal(saved.agent, 'agy');
-  assert.equal(saved.agyModel, 'gemini-4-neon-medium');
+  assert.equal(saved.claudeModel, 'claude-sonnet-5-5');
+  assert.equal(saved.agyModel, 'gemini-4-carbon-high');
   assert.equal(saved.agyEffort, 'medium');
   assert.equal(saved.monthlyBudgetUsd, 80);
   assert.equal(saved.ringOnFail, false);
+
+  // Invalid / typo model strings must be ignored by server-side validation
+  const postInvalidGlobal = await server.inject({
+    method: 'POST',
+    url: '/admin/config',
+    headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'agent=agy&claudeModel=claude-typo&agyModel=gemini-4-neon-hi&geminiLiveModel=broken-live',
+  });
+  assert.equal(postInvalidGlobal.statusCode, 303);
+  const afterInvalid = getBrainSettings(db, config);
+  assert.equal(afterInvalid.claudeModel, 'claude-sonnet-5-5');
+  assert.equal(afterInvalid.agyModel, 'gemini-4-carbon-high');
+  assert.equal(afterInvalid.geminiLiveModel, config.voice.model);
+
+  // Cross-agent model override (agy model on claude agent) is cleared to inherit
+  const postMismatch = await server.inject({
+    method: 'POST',
+    url: '/admin/apps/talkbuddy/config',
+    headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'agent=claude&model=gemini-4-neon-high',
+  });
+  assert.equal(postMismatch.statusCode, 303);
+  assert.deepEqual(getAppSettingsOverride(db, 'talkbuddy'), { agent: 'claude' });
 
   const postApp = await server.inject({
     method: 'POST',
@@ -76,7 +100,7 @@ test('Console config dashboard saves global & per-app settings and displays usag
   assert.equal(resolved.claudeModel, 'claude-opus-5-5');
 
   recordUsageRun(db, { appSlug: 'talkbuddy', agent: 'claude', model: 'claude-opus-5-5', costUsd: 1.25, durationMs: 4200 });
-  recordUsageRun(db, { appSlug: 'talkbuddy', agent: 'agy', model: 'gemini-4-neon-medium', costUsd: 0.35, durationMs: 3100 });
+  recordUsageRun(db, { appSlug: 'talkbuddy', agent: 'agy', model: 'gemini-4-carbon-high', costUsd: 0.35, durationMs: 3100 });
   const usage = getUsageSummary(db, config);
   assert.equal(usage.monthRuns, 2);
   assert.equal(Number(usage.monthCostUsd.toFixed(2)), 1.6);
@@ -92,6 +116,12 @@ test('Console config dashboard saves global & per-app settings and displays usag
   assert.ok(adminHtml.body.includes('<input type="radio" name="agent" value="agy" checked>'));
   assert.ok(adminHtml.body.includes('class="form-grid agent-fields claude-only"'));
   assert.ok(adminHtml.body.includes('class="form-grid agent-fields agy-only"'));
+  // All 4 model fields must be closed <select> dropdowns (no free-text inputs or datalists)
+  assert.ok(adminHtml.body.includes('<select name="claudeModel">'));
+  assert.ok(adminHtml.body.includes('<select name="agyModel">'));
+  assert.ok(adminHtml.body.includes('<select name="geminiLiveModel">'));
+  assert.ok(adminHtml.body.includes('<select name="model" data-ov-model>'));
+  assert.doesNotMatch(adminHtml.body, /<datalist|<input[^>]+name="(claudeModel|agyModel|geminiLiveModel|model)"/);
   assert.doesNotMatch(adminHtml.body, /autoApprove|Auto-approve/);
   const savedHtml = await server.inject({ method: 'GET', url: '/admin?view=settings&saved=1', headers: { cookie: sessionCookie } });
   assert.ok(savedHtml.body.includes('Settings saved.'));
@@ -105,6 +135,23 @@ test('Console config dashboard saves global & per-app settings and displays usag
     payload: 'agent=agy',
   });
   assert.equal(denied.statusCode, 403);
+
+  // Custom .env models remain valid options in the select catalog and pass validation
+  const envConfig = {
+    ...config,
+    voice: { ...config.voice, model: 'gemini-2.5-flash-native-audio-preview-12-2025' },
+  };
+  const envServer = buildServer({ config: envConfig, db, google: google.auth });
+  const envPost = await envServer.inject({
+    method: 'POST',
+    url: '/admin/config',
+    headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'geminiLiveModel=gemini-2.5-flash-native-audio-preview-12-2025',
+  });
+  assert.equal(envPost.statusCode, 303);
+  assert.equal(getBrainSettings(db, envConfig).geminiLiveModel, 'gemini-2.5-flash-native-audio-preview-12-2025');
+  const envHtml = await envServer.inject({ method: 'GET', url: '/admin?view=settings', headers: { cookie: sessionCookie } });
+  assert.ok(envHtml.body.includes('<option value="gemini-2.5-flash-native-audio-preview-12-2025" selected>'));
 });
 
 test('AgyCliRunner and DynamicAgentRunner switch live between claude and agy and record usage', async () => {

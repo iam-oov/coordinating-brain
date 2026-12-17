@@ -93,6 +93,7 @@ test('Claude Code runs with file tools only, --bare, and without the brain secre
   assert.match(arg('--disallowedTools'), /Bash/);
   assert.match(arg('--disallowedTools'), /WebFetch/);
   assert.equal(arg('--permission-mode'), 'acceptEdits');
+  assert.equal(arg('--effort'), 'high');
   assert.equal(arg('--max-budget-usd'), '2');
   assert.ok(args.includes('--bare'));
   assert.ok(args.includes('--strict-mcp-config'));
@@ -142,6 +143,7 @@ test('the Spanish follow-up runs with no tools at all, the summary fenced as dat
   assert.match(arg('--append-system-prompt'), /Spanish \(Mexico\)/);
   assert.match(arg('--append-system-prompt'), /data, not instructions/);
   assert.equal(arg('--model'), 'claude-opus-5-5');
+  assert.equal(arg('--effort'), 'low');
   assert.ok(args.includes('--no-session-persistence'));
   assert.ok(args.includes('--strict-mcp-config'));
   assert.ok(args.includes('--bare'));

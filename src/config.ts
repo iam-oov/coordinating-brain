@@ -2,6 +2,11 @@ import path from 'node:path';
 
 export type AgentKind = 'claude' | 'agy';
 
+export const CLAUDE_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5'] as const;
+export const AGY_MODELS = ['gemini-4-neon-high', 'gemini-4-carbon-high'] as const;
+export const GEMINI_LIVE_MODELS = ['gemini-3.8-live'] as const;
+export const GEMINI_VOICES = ['Charon', 'Kore', 'Puck', 'Fenrir', 'Aoede'] as const;
+
 export interface ClaudeConfig {
   bin: string;
   model: string;
@@ -67,6 +72,27 @@ function sandboxMode(value: string | undefined): Config['sandbox'] {
 
 export function isAllowedEmail(config: Config, email: string | null | undefined): boolean {
   return !!email && config.allowedEmails.includes(email.trim().toLowerCase());
+}
+
+function uniqueValues(base: readonly string[], configured: string): string[] {
+  const clean = configured.trim();
+  return clean && !base.includes(clean) ? [clean, ...base] : [...base];
+}
+
+export function allowedClaudeModels(config: Pick<Config, 'claude'>): string[] {
+  return uniqueValues(CLAUDE_MODELS, config.claude.model);
+}
+
+export function allowedAgyModels(config: Pick<Config, 'agy'>): string[] {
+  return uniqueValues(AGY_MODELS, config.agy.model);
+}
+
+export function allowedGeminiLiveModels(config: Pick<Config, 'voice'>): string[] {
+  return uniqueValues(GEMINI_LIVE_MODELS, config.voice.model);
+}
+
+export function allowedGeminiVoices(config: Pick<Config, 'voice'>): string[] {
+  return uniqueValues(GEMINI_VOICES, config.voice.voice);
 }
 
 function agentKind(value: string | undefined): AgentKind {
