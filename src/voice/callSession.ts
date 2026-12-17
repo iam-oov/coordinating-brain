@@ -26,8 +26,8 @@ import { connectGeminiLive } from './geminiLive.ts';
 export type SubmitRequestFn = (
   slug: string,
   text: string,
-  opts?: { allowCore?: boolean; authorEmail?: string; authorName?: string },
-) => { ok: true; request: Request } | { ok: false; error: string };
+  opts?: { allowCore?: boolean; mode?: 'issue' | 'direct'; authorEmail?: string; authorName?: string },
+) => Promise<{ ok: true; request: Request } | { ok: false; error: string }> | { ok: true; request: Request } | { ok: false; error: string };
 
 const OUTPUT_PCM_BYTES_PER_MS = 48;
 const DEFAULT_PLAYBACK_MARGIN_MS = 500;
@@ -58,6 +58,8 @@ export interface VoiceSessionDeps {
   callerName: string;
   incomingCallId?: string;
   submitRequest: SubmitRequestFn;
+  runRequestLocally?: (requestId: number, opts?: { allowCore?: boolean }) => Promise<boolean>;
+  cancelRequest?: (requestId: number, reason?: string) => Promise<boolean>;
   wakeWorker?: () => void;
   abortWorker?: (requestId: number, reason?: string) => boolean;
   connector?: GeminiLiveConnector;
@@ -113,6 +115,11 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
           description:
             'Set to true only when the owner explicitly confirms the changes may modify protected core files, dependencies, or Android permissions.',
         },
+        run_directly: {
+          type: 'boolean',
+          description:
+            'Leave false by default so Cerebro opens a GitHub Issue for Idea Judge. Set to true only when the owner explicitly asks Cerebro to code and build it directly right now without Idea Judge.',
+        },
       },
       required: ['text', 'user_confirmed'],
     },
@@ -137,8 +144,8 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
         },
         action: {
           type: 'string',
-          enum: ['retry', 'force', 'discard'],
-          description: 'Action to take on the request. Use force to rerun a failed or discarded request with protected core unlocked and optional extra notes.',
+          enum: ['retry', 'force', 'discard', 'run_local'],
+          description: 'Action to take on the request. Use run_local to execute an existing GitHub Issue request directly in Cerebro right now. Use force to rerun a failed or discarded request with protected core unlocked and optional extra notes.',
         },
         reason: {
           type: 'string',
@@ -188,8 +195,8 @@ function buildInstructions(params: {
     '5. Wait until they say they have no more ideas (for example: "ya es todo", "nada más", "eso es todo", "that\'s all"). Then summarize and compress the ENTIRE draft list in 1-2 short spoken sentences and ask for ONE final confirmation (for example: "Entonces en resumen quieres..., ¿lo envío así?").',
     '6. STOP speaking and wait for their reply. NEVER call submit_request in the same turn you ask for confirmation.',
     '7. If they correct or add details during confirmation, update the draft with manage_draft, re-summarize, and ask for confirmation again.',
-    '8. Only after they explicitly confirm ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request ONCE with user_confirmed=true and a clean, compressed plain-text prompt covering every item in the draft list.',
-    '9. Once submit_request (or decide_request) succeeds, confirm briefly in 1 sentence and explicitly tell them that if they do not need anything else, you will hang up automatically in 5 seconds (for example: "Listo, ya envié tus cambios. Si no necesitas nada más, cuelgo en 5 segundos."). Do NOT call end_call for this 5-second countdown — the server runs the 5-second silence timer automatically and cancels it if they speak again. If submit_request fails validation, explain why briefly.',
+    '8. Only after they explicitly confirm ("sí", "dale", "envíalo", "correcto", "yes"), call submit_request ONCE with user_confirmed=true and a clean, compressed plain-text prompt covering every item in the draft list. By default leave run_directly=false so Cerebro opens a GitHub Issue for Idea Judge; only set run_directly=true if the owner explicitly asks to skip Idea Judge and build it directly in Cerebro right now.',
+    '9. Once submit_request (or decide_request) succeeds, confirm briefly in 1 sentence (mention the GitHub Issue number if status is "issue") and explicitly tell them that if they do not need anything else, you will hang up automatically in 5 seconds (for example: "Listo, ya envié tus cambios. Si no necesitas nada más, cuelgo en 5 segundos."). Do NOT call end_call for this 5-second countdown — the server runs the 5-second silence timer automatically and cancels it if they speak again. If submit_request fails validation, explain why briefly.',
     'If any item in the draft list clearly touches protected core areas (sign-in, Cerebro mailbox/voice, dependencies, or Android permissions), ask during the final confirmation whether they want to authorize modifying the core; if they confirm, pass allow_core=true to submit_request so it runs unlocked and publishes directly if tests pass.',
     'If a previous request was discarded or failed because it needed core access or clarification, explain why and offer to force it with decide_request(action="force", notes=...) so it incorporates any extra comments, unlocks the core, and publishes directly if tests pass.',
     'Always use list_recent_requests instead of guessing statuses or versions.',
@@ -437,7 +444,13 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         };
       }
       const allowCore = tc.args.allow_core === true;
-      const res = submitRequest(app.slug, text, { allowCore, authorEmail: callerEmail, authorName: callerName });
+      const runDirectly = tc.args.run_directly === true;
+      const res = await submitRequest(app.slug, text, {
+        allowCore,
+        mode: runDirectly ? 'direct' : undefined,
+        authorEmail: callerEmail,
+        authorName: callerName,
+      });
       if (!res.ok) {
         sendJson({ type: 'tool_event', name: 'submit_request', ok: false, summary: res.error });
         return { ok: false, error: res.error };
@@ -450,12 +463,18 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         ok: true,
         requestId: res.request.id,
         status: res.request.status,
-        summary: `Request #${res.request.id}: ${res.request.status}`,
+        issueNumber: res.request.issueNumber,
+        issueUrl: res.request.issueUrl,
+        summary: res.request.issueNumber
+          ? `Issue #${res.request.issueNumber} creado (#${res.request.id})`
+          : `Request #${res.request.id}: ${res.request.status}`,
       });
       return {
         ok: true,
         requestId: res.request.id,
         status: res.request.status,
+        issueNumber: res.request.issueNumber,
+        issueUrl: res.request.issueUrl,
         reason: res.request.reason,
         autoHangupInSeconds: countdownSeconds,
       };
@@ -509,12 +528,37 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           ...(changed ? { autoHangupInSeconds: countdownSeconds } : {}),
         };
       }
+      if (action === 'run_local') {
+        const changed = deps.runRequestLocally ? await deps.runRequestLocally(target.id) : false;
+        if (changed) {
+          hangupAfterTurn = { reason: 'request_run_local', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
+        }
+        sendJson({
+          type: 'tool_event',
+          name: 'decide_request',
+          ok: changed,
+          requestId: target.id,
+          summary: changed ? `Running #${target.id} in Cerebro` : 'Could not run locally',
+        });
+        return {
+          ok: changed,
+          status: changed ? 'approved' : target.status,
+          ...(changed ? { autoHangupInSeconds: countdownSeconds } : {}),
+        };
+      }
       if (action === 'discard' || action === 'reject') {
         const discardReason = reason || 'Descartada por voz.';
-        const changed = discardRequestById(db, target.id, discardReason);
+        let changed: boolean;
+        if (deps.cancelRequest) {
+          changed = await deps.cancelRequest(target.id, discardReason);
+        } else {
+          changed = discardRequestById(db, target.id, discardReason);
+          if (changed) {
+            appendLog(db, target.id, discardReason);
+            deps.abortWorker?.(target.id, discardReason);
+          }
+        }
         if (changed) {
-          appendLog(db, target.id, discardReason);
-          deps.abortWorker?.(target.id, discardReason);
           hangupAfterTurn = { reason: 'request_discard', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
         }
         sendJson({

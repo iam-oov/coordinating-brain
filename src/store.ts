@@ -28,9 +28,9 @@ export interface App {
   favorite?: boolean;
 }
 
-export type RequestStatus = 'approved' | 'running' | 'built' | 'failed' | 'discarded';
+export type RequestStatus = 'issue' | 'approved' | 'running' | 'built' | 'failed' | 'discarded';
 
-export type RequestKind = 'change' | 'revert';
+export type RequestKind = 'change' | 'revert' | 'sync_build';
 
 export interface Request {
   id: number;
@@ -41,6 +41,8 @@ export interface Request {
   text: string;
   revertSha: string | null;
   pushedSha: string | null;
+  issueNumber: number | null;
+  issueUrl: string | null;
   forced: boolean;
   status: RequestStatus;
   reason: string | null;
@@ -149,6 +151,8 @@ type RequestRow = {
   text: string;
   revert_sha: string | null;
   pushed_sha: string | null;
+  issue_number: number | null;
+  issue_url: string | null;
   forced: number;
   status: RequestStatus;
   reason: string | null;
@@ -168,6 +172,8 @@ function toRequest(r: RequestRow): Request {
     text: r.text,
     revertSha: r.revert_sha,
     pushedSha: r.pushed_sha,
+    issueNumber: r.issue_number,
+    issueUrl: r.issue_url,
     forced: r.forced === 1,
     status: r.status,
     reason: r.reason,
@@ -184,6 +190,9 @@ export interface CreateRequestInput {
   authorEmail?: string | null;
   authorName?: string | null;
   forced?: boolean;
+  status?: 'issue' | 'approved';
+  issueNumber?: number | null;
+  issueUrl?: string | null;
 }
 
 export type CreateRequestResult = { ok: true; request: Request } | { ok: false; error: string };
@@ -191,10 +200,11 @@ export type CreateRequestResult = { ok: true; request: Request } | { ok: false; 
 export function createRequest(db: Db, input: CreateRequestInput, now = Date.now()): CreateRequestResult {
   const checked = validateRequestText(input.text);
   if (!checked.ok) return { ok: false, error: checked.error };
+  const status = input.status ?? 'approved';
   const res = db
     .prepare(
-      `INSERT INTO requests (app_slug, author_email, author_name, text, forced, status, created_at)
-       VALUES (?, ?, ?, ?, ?, 'approved', ?)`,
+      `INSERT INTO requests (app_slug, author_email, author_name, text, forced, status, issue_number, issue_url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.appSlug,
@@ -202,9 +212,74 @@ export function createRequest(db: Db, input: CreateRequestInput, now = Date.now(
       input.authorName ?? null,
       checked.text,
       input.forced ? 1 : 0,
+      status,
+      input.issueNumber ?? null,
+      input.issueUrl ?? null,
       now,
     );
   return { ok: true, request: getRequest(db, Number(res.lastInsertRowid))! };
+}
+
+export function createSyncBuildRequest(
+  db: Db,
+  input: { appSlug: string; sha: string; text: string },
+  now = Date.now(),
+): Request {
+  const res = db
+    .prepare(
+      `INSERT INTO requests (app_slug, kind, text, pushed_sha, status, created_at)
+       VALUES (?, 'sync_build', ?, ?, 'approved', ?)`,
+    )
+    .run(input.appSlug, input.text.slice(0, 500), input.sha, now);
+  return getRequest(db, Number(res.lastInsertRowid))!;
+}
+
+export function hasBuildOrPendingSyncForSha(db: Db, appSlug: string, sha: string): boolean {
+  const built = db.prepare('SELECT 1 FROM builds WHERE app_slug = ? AND commit_sha = ? LIMIT 1').get(appSlug, sha);
+  if (built) return true;
+  const queued = db
+    .prepare(
+      `SELECT 1 FROM requests
+       WHERE app_slug = ? AND kind = 'sync_build' AND pushed_sha = ? AND status IN ('approved', 'running', 'built')
+       LIMIT 1`,
+    )
+    .get(appSlug, sha);
+  return Boolean(queued);
+}
+
+export function promoteIssueRequest(db: Db, id: number, opts?: { allowCore?: boolean }): boolean {
+  const res = db
+    .prepare(
+      `UPDATE requests
+       SET status = 'approved', forced = CASE WHEN ? = 1 THEN 1 ELSE forced END,
+           reason = NULL, started_at = NULL, finished_at = NULL
+       WHERE id = ? AND status = 'issue'`,
+    )
+    .run(opts?.allowCore ? 1 : 0, id);
+  return res.changes === 1;
+}
+
+export function completeIssueRequestsForCommit(
+  db: Db,
+  appSlug: string,
+  issueNumbers: number[],
+  summary: string,
+  now = Date.now(),
+): number[] {
+  if (!issueNumbers.length) return [];
+  const completed: number[] = [];
+  for (const issueNum of issueNumbers) {
+    const rows = db
+      .prepare(`SELECT id FROM requests WHERE app_slug = ? AND status = 'issue' AND issue_number = ?`)
+      .all(appSlug, issueNum) as { id: number }[];
+    for (const row of rows) {
+      const res = db
+        .prepare(`UPDATE requests SET status = 'built', reason = ?, finished_at = ? WHERE id = ? AND status = 'issue'`)
+        .run(summary, now, row.id);
+      if (res.changes === 1) completed.push(row.id);
+    }
+  }
+  return completed;
 }
 
 export function createRevertRequest(db: Db, build: Build, now = Date.now()): Request {
@@ -291,7 +366,7 @@ export function discardRequestById(db: Db, id: number, reason: string, now = Dat
   const res = db
     .prepare(
       `UPDATE requests SET status = 'discarded', reason = ?, finished_at = ?
-       WHERE id = ? AND status IN ('approved', 'running', 'failed')`,
+       WHERE id = ? AND status IN ('issue', 'approved', 'running', 'failed')`,
     )
     .run(reason, now, id);
   return res.changes === 1;

@@ -1,6 +1,7 @@
 import { JEEP_OBD2, TALK_BUDDY } from './apps.ts';
 import { loadConfig } from './config.ts';
 import { openDb } from './db.ts';
+import { createGitHubClient } from './github.ts';
 import { createGoogleCodeExchange, createGoogleVerifier } from './google.ts';
 import type { GoogleAuth } from './google.ts';
 import { createPushNotifier } from './push/fcm.ts';
@@ -41,6 +42,7 @@ if (config.allowedEmails.length === 0) console.warn('ALLOWED_EMAILS is empty: no
 
 const apiKey = process.env.ANTHROPIC_API_KEY ?? '';
 const push = createPushNotifier(db, config);
+const github = createGitHubClient(config.github);
 let worker: WorkerHandle | null = null;
 if (config.workerEnabled && !config.sandbox) {
   console.warn('SANDBOX is not set (systemd or none): the worker stays off.');
@@ -51,7 +53,7 @@ if (config.workerEnabled && !config.sandbox) {
   const sandbox = config.sandbox === 'systemd' ? new SystemdSandbox(config.sandboxDir, 'systemctl', sharedCaches) : new DirectSandbox();
   if (config.sandbox === 'none') console.warn('SANDBOX=none: the AI-written tests run without isolation.');
   worker = startWorker(
-    { db, config, sandbox, push, runner: new DynamicAgentRunner(db, config, apiKey, secrets) },
+    { db, config, sandbox, push, github, runner: new DynamicAgentRunner(db, config, apiKey, secrets) },
     config.workerPollMs,
   );
 }
@@ -61,12 +63,13 @@ const server = buildServer({
   db,
   google,
   push,
+  github,
   wakeWorker: () => worker?.wake(),
   abortWorker: (id, reason) => worker?.abort(id, reason) ?? false,
 });
 await server.listen({ port: config.port, host: config.host });
 console.log(
-  `coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'}, push ${push.enabled ? 'fcm' : 'off'}, voice ${config.voice.geminiApiKey ? 'gemini-live' : 'off'})`,
+  `coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'}, push ${push.enabled ? 'fcm' : 'off'}, voice ${config.voice.geminiApiKey ? 'gemini-live' : 'off'}, github-issues ${github.enabled ? 'on' : 'off'}, webhook ${config.github.webhookSecret ? 'on' : 'off'})`,
 );
 
 let shuttingDown = false;

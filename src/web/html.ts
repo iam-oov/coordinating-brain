@@ -86,6 +86,7 @@ button.danger, .button.danger { background:var(--bad); color:var(--bad-fg); }
 button.quiet { background:transparent; color:var(--bad); border-color:var(--bad); }
 .status { display:inline-block; font-size:.76rem; font-weight:600; line-height:1.4; padding:2px 7px; border-radius:5px;
   white-space:nowrap; color:var(--muted); background:color-mix(in srgb, currentColor 10%, transparent); }
+.status.issue { color:var(--node-text); }
 .status.built { color:var(--ok); }
 .status.failed, .status.discarded { color:var(--bad); }
 .error { color:var(--bad); }
@@ -281,6 +282,7 @@ button.small, .button.small { min-height:40px; padding:0 14px; font-size:.9rem; 
 .req-when { font-size:.8rem; color:var(--muted); white-space:nowrap; padding-top:2px; }
 .req-text { grid-column:2 / 4; font-size:.92rem; color:var(--muted); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
 .sn { width:14px; height:14px; border-radius:50%; box-sizing:border-box; margin-top:4px; border:3px solid var(--field); }
+.sn.issue { border-color:var(--node); background:var(--node); }
 .sn.approved { border-color:var(--branch); }
 .sn.running { border-color:var(--branch); background:var(--branch); animation:sn-pulse 1.6s cubic-bezier(.2,.7,.2,1) infinite; }
 .sn.built { border-color:var(--ok); background:var(--ok); }
@@ -453,6 +455,7 @@ ${FONTS}
 }
 
 export const API_STATUS_LABEL: Record<string, string> = {
+  issue: 'En GitHub Issue',
   approved: 'En cola',
   running: 'Programándose',
   built: 'Lista',
@@ -512,6 +515,7 @@ export function parseLog(run: string): LogEntry[] {
 }
 
 export const STATUS_LABEL: Record<string, string> = {
+  issue: 'Issue',
   approved: 'Queued',
   running: 'Building',
   built: 'Built',

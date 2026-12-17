@@ -41,6 +41,12 @@ export interface FcmConfig {
   googleServicesFile: string;
 }
 
+export interface GitHubConfig {
+  token: string;
+  issueLabel: string;
+  webhookSecret: string;
+}
+
 export interface Config {
   port: number;
   host: string;
@@ -64,6 +70,7 @@ export interface Config {
   agy: AgyConfig;
   voice: VoiceConfig;
   fcm: FcmConfig;
+  github: GitHubConfig;
   gitAuthorName: string;
   gitAuthorEmail: string;
 }
@@ -164,11 +171,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       model: env.GEMINI_LIVE_MODEL ?? 'gemini-3.8-live',
       voice: env.GEMINI_VOICE ?? 'Charon',
       ringOnBuilt: env.RING_ON_BUILT !== '0',
-      ringOnFail: (env.RING_ON_FAIL ?? env.RING_ON_REVIEW_OR_FAIL) !== '0',
+      ringOnFail: env.RING_ON_FAIL !== '0',
     },
     fcm: {
       serviceAccountFile: env.FCM_SERVICE_ACCOUNT_FILE ?? '',
       googleServicesFile: env.FCM_GOOGLE_SERVICES_FILE ?? '',
+    },
+    github: {
+      token: env.GITHUB_TOKEN ?? '',
+      issueLabel: env.GITHUB_ISSUE_LABEL?.trim() || 'cerebro-idea',
+      webhookSecret: env.GITHUB_WEBHOOK_SECRET ?? '',
     },
     gitAuthorName: env.GIT_AUTHOR_NAME ?? 'coordinating-brain[bot]',
     gitAuthorEmail: env.GIT_AUTHOR_EMAIL ?? 'coordinating-brain@users.noreply.github.com',

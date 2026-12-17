@@ -4,12 +4,15 @@ import path from 'node:path';
 import type { Config } from '../config.ts';
 import { DEFAULT_MAX_ATTEMPTS } from '../config.ts';
 import type { Db } from '../db.ts';
+import type { GitHubClient } from '../github.ts';
+import { extractClosedIssueNumbers } from '../github.ts';
 import type { PushNotifier } from '../push/fcm.ts';
 import type { App, Request } from '../store.ts';
 import {
   addBuild,
   appendLog,
   buildForRequest,
+  completeIssueRequestsForCommit,
   finishRequest,
   getApp,
   getBrainSettings,
@@ -36,6 +39,7 @@ export interface PipelineDeps {
   runner: AgentRunner;
   sandbox: TestSandbox;
   push?: PushNotifier;
+  github?: GitHubClient;
 }
 
 class Stop extends Error {
@@ -93,7 +97,10 @@ export async function processRequest(
     await gitWithSignal(dir, signal, 'config', 'user.email', config.gitAuthorEmail);
 
     let summary = req.reason || 'Cambio implementado.';
-    if (req.pushedSha) {
+    if (req.kind === 'sync_build') {
+      if (!req.pushedSha) throw new Stop('failed', 'Falta el commit SHA para compilar desde main.');
+      summary = await syncBuildFromMain(job, req.pushedSha);
+    } else if (req.pushedSha) {
       await resumePublished(job, req.pushedSha);
     } else {
       summary = await implementAndPublish(job);
@@ -102,6 +109,19 @@ export async function processRequest(
     const updated = finishRequest(db, req.id, 'built', summary);
     if (updated) {
       const built = buildForRequest(db, req.id);
+      if (req.kind === 'change' && req.issueNumber && deps.github?.enabled) {
+        const shaNote = built ? ` (${built.commitSha.slice(0, 7)}, APK v${built.versionCode})` : '';
+        try {
+          await deps.github.markHandledByCerebro(
+            app.repoUrl,
+            req.issueNumber,
+            `Implementada y publicada directamente por Cerebro${shaNote}.\n\n${summary}`,
+            { close: true },
+          );
+        } catch (err) {
+          log(`Aviso: no se pudo cerrar el issue #${req.issueNumber} en GitHub: ${(err as Error).message}`);
+        }
+      }
       await deps.push?.notifyRequestEvent({
         appSlug: req.appSlug,
         requestId: req.id,
@@ -160,6 +180,39 @@ async function implementAndPublish(job: Job): Promise<string> {
   }
   await commitPushPublish(job, summary);
   return summary;
+}
+
+export function withBuildNumber(buildCmd: string, versionCode: number): string {
+  const trimmed = buildCmd.trim();
+  if (!/^flutter\s+build\s+apk\b/.test(trimmed) || /--build-number\b/.test(trimmed)) return trimmed;
+  return `${trimmed} --build-number=${versionCode}`;
+}
+
+async function syncBuildFromMain(job: Job, sha: string): Promise<string> {
+  const { deps, app, req, dir, signal, log, assertActive } = job;
+  if (buildForRequest(deps.db, req.id)) return req.text;
+  log(`Compilando commit externo ${sha.slice(0, 7)} desde ${app.branch}`);
+  await fetchBranch(dir, app.branch, signal);
+  await gitWithSignal(dir, signal, 'checkout', '-q', '--detach', sha);
+  const fullMessage = (await gitWithSignal(dir, signal, 'log', '-1', '--format=%B', sha)).trim();
+  const subject = fullMessage.split('\n')[0]?.trim() || req.text;
+  const versionCode = Math.max(maxVersionCode(deps.db, app.slug) + 1, readVersionCode(dir, app));
+  log(`Versión APK: ${versionCode} (sin ejecutar testCmd)`);
+  const check = await verify(job, { skipTests: true, buildCmd: withBuildNumber(app.buildCmd, versionCode) });
+  if (!check.ok) throw new Stop('failed', `El commit ${sha.slice(0, 7)} de ${app.branch} no compiló.`);
+  assertActive();
+  publish(job, versionCode, sha);
+  const closedIssues = extractClosedIssueNumbers(fullMessage);
+  const completedIds = completeIssueRequestsForCommit(
+    deps.db,
+    app.slug,
+    closedIssues,
+    `Publicada desde PR en ${app.branch} (${sha.slice(0, 7)}, APK v${versionCode}).`,
+  );
+  if (completedIds.length) {
+    log(`Solicitudes de issue cerradas automáticamente: ${completedIds.map((id) => `#${id}`).join(', ')}`);
+  }
+  return subject;
 }
 
 async function resumePublished(job: Job, sha: string): Promise<void> {
@@ -348,19 +401,15 @@ async function prepareRevert(
   return `Se revirtió el cambio ${req.revertSha.slice(0, 7)}.`;
 }
 
-async function verify({
-  deps,
-  app,
-  dir,
-  signal,
-  log,
-  assertActive,
-}: Job): Promise<{ ok: true } | { ok: false; feedback: string; signature: string }> {
+async function verify(
+  { deps, app, dir, signal, log, assertActive }: Job,
+  opts?: { skipTests?: boolean; buildCmd?: string },
+): Promise<{ ok: true } | { ok: false; feedback: string; signature: string }> {
   const cmdCwd = appWorkDir(dir, app);
   const steps = [
     ['Preparación', app.prepareCmd, false],
-    ['Pruebas', app.testCmd, true],
-    ['Compilación', app.buildCmd, false],
+    ['Pruebas', opts?.skipTests ? '' : app.testCmd, true],
+    ['Compilación', opts?.buildCmd ?? app.buildCmd, false],
   ] as const;
   for (const [name, cmd, sandboxed] of steps) {
     if (!cmd) continue;

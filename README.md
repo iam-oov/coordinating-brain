@@ -1,32 +1,32 @@
 # coordinating-brain
 
-Personal backend (**Cerebro**) that receives improvement requests from whitelisted Google account(s), implements them with Claude Code or Antigravity CLI, verifies and builds the app in a sandbox, pushes linearly to `main`, and publishes the updated Android APK.
+Personal 24/7 backend (**Cerebro**) for your Android apps (`Jeep OBD2` and `TalkBuddy`):
+- **Issue-first intake (Orca universal agents):** by default, new ideas from `/admin`, the Android app, or Gemini Live voice calls open a GitHub Issue (`cerebro-idea`) in the target repo so Orca's universal `Idea Judge` and `Feature Builder` bots can debate, `/grill-me`, and open a PR.
+- **Webhook-driven APK publishing:** when a PR merges to `main`, `POST /webhooks/github` triggers an instant `sync_build` (skips `testCmd` and AI, bumps Android `versionCode` via `--build-number` without committing back to `main`), publishes the APK, closes matching Cerebro issue requests, and sends an FCM notification/ring.
+- **Direct Cerebro fallback:** whenever Orca is off or you want a fast change right now, submit with `mode: "direct"` (or click **Run in Cerebro** on any open Issue) to run Claude Code or Antigravity CLI locally with `diffGate` + `systemd` sandbox.
 
 ## How it works
 
 ```
- app / voice / console          worker                            GitHub + APKs
-┌──────────────────────┐     ┌─────────────────────────────┐     ┌──────────────────────┐
-│ whitelisted account  │     │ AI agent edits files        │     │ commit pushed to     │
-│ signs in with Google │ ──▶ │ diff gate · sandbox · build │ ──▶ │ main · APK published │
-│ and queues a request │     │ FIFO · retry & burn guards  │     │ + FCM ring / push    │
-└──────────────────────┘     └─────────────────────────────┘     └──────────────────────┘
+ app / voice / console          GitHub + Orca (default)           Cerebro APK publish
+┌──────────────────────┐     ┌──────────────────────────────┐     ┌──────────────────────┐
+│ whitelisted account  │ ──▶ │ GitHub Issue (cerebro-idea)  │ ──▶ │ merge PR to main     │
+│ signs in with Google │     │ Idea Judge → Feature Builder │     │ POST /webhooks/github│
+└──────────┬───────────┘     └──────────────────────────────┘     │ sync_build → APK+FCM │
+           │                                                      └──────────────────────┘
+           └─ (manual "Run directly in Cerebro" / fallback) ──▶ Claude/Agy + diffGate + sandbox
 ```
 
-1. **Access.** Only Google accounts listed in `ALLOWED_EMAILS` (falling back to `ADMIN_EMAILS`) can sign in on the web console (`/admin`), mobile API, or voice WebSocket. Public pages (`/`, `/apps/:slug`, `/apps/:slug/apk`, `/privacy`, `/health`) stay open without login.
-2. **Queueing.** Every request enters directly as `approved` and runs sequentially (FIFO) in the worker. Multiple requests can be queued per app (up to 2000 characters each).
-3. **Implementation.** The worker clones `app.branch` (`main`) and runs either Claude Code (`claude -p --bare`, file tools only) or Antigravity CLI (`agy -p --sandbox`), recording cost, token counts, and duration in `usage_runs`.
-4. **Diff gate.** Only the app's `allowedPaths` (`lib/`, `test/`, `assets/`), minus its **protected core** (`lib/core/`, `test/core/`); never `android/`, `ios/`, `.github/`, `.claude/`, `pubspec.*`, `CLAUDE.md`/`AGENTS.md`, secrets, or key files; at most 2000 changed lines; no binary files; no secrets or `Process.run`.
+1. **Access.** Only Google accounts listed in `ALLOWED_EMAILS` (falling back to `ADMIN_EMAILS`) can sign in on `/admin`, the mobile API, or voice WebSocket. Public pages (`/`, `/apps/:slug`, `/apps/:slug/apk`, `/privacy`, `/health`) stay open without login.
+2. **Intake routing.** When `GITHUB_TOKEN` is set, new ideas default to creating a GitHub Issue (`status: issue`, label `GITHUB_ISSUE_LABEL`, default `cerebro-idea`). Passing `mode: "direct"` (API), checking **Run directly in Cerebro** (`/admin`), or asking in voice (`run_directly: true`) queues straight into Cerebro's worker (`status: approved`). You can also promote any `issue` request later via **Run in Cerebro** (`run-local`), which tags the GitHub Issue `handled-by-cerebro`.
+3. **Webhook APK publishing (`sync_build`).** `POST /webhooks/github` verifies `X-Hub-Signature-256` with `GITHUB_WEBHOOK_SECRET`. On a `push` to `refs/heads/<branch>` for a registered app whose SHA is not yet built, it enqueues a `sync_build`: checks out the commit, runs `prepareCmd` + `buildCmd --build-number=<nextVersionCode>` (no `testCmd`, no AI, no push back), publishes the APK, closes any Cerebro `issue` request referenced by `Closes #<N>` / `(#<N>)`, and rings/notifies via FCM.
+4. **Local AI worker & diff gate.** Direct/fallback runs clone `main`, run Claude Code (`claude -p --bare`) or Antigravity CLI (`agy -p --sandbox`), enforce `diffGate` (`allowedPaths` minus `protectedPaths`; never `android/`, `ios/`, `.github/`, `.claude/`, `pubspec.*`, `CLAUDE.md`/`AGENTS.md`, secrets, keys, binaries, >2000 lines, or `Process.run`), run `systemd` sandbox tests, bump `versionCode`, push to `main`, and close the linked GitHub Issue if it originated as one.
 5. **Retry, Force & Cancel.**
-   - **Retry** re-queues a failed or discarded request with standard diff-gate rules.
-   - **Force** (from `/admin`, mobile API, or voice — optionally with extra notes) or submitting with `allowCore` unlocks `protectedPaths`, `pubspec.yaml`, and `AndroidManifest.xml`, while keeping Gradle, signing, CI, and secret blocks intact.
-   - **Cancel / Abort** stops a queued or actively running build immediately (terminating the AI subprocess group and `cb-test@<id>.service` sandbox unit) and prevents any late push.
-6. **Token-burn & crash guards.**
-   - Configurable `MAX_ATTEMPTS` (default `2`, range `1..5`) and `AGY_TIMEOUT_MINUTES` (default `15`, range `1..60`) via `.env` and `/admin?view=settings`.
-   - Repeated-error short-circuiting (`failureSignature`) stops retries early when consecutive attempts fail with the same error.
-   - `SIGTERM`/`SIGINT` aborts active unpushed builds cleanly; on startup, only `running` requests with a recorded `pushed_sha` are re-queued to republish the APK (never re-running the AI), while unpushed crashed runs are marked `failed`.
-7. **Verification, publish & rollback.** The worker runs `prepareCmd`, sandboxed `testCmd`, and `buildCmd`, bumps `versionCode`, commits, pushes to `main` (rebasing if `main` moved), and publishes the APK under `data/apks/<slug>/`. Any published build can be reverted in one click from `/admin` (`git revert` + new APK).
-8. **Voice & push.** Bidirectional Gemini Live voice calls (`/api/apps/:slug/voice`) support live draft batching (`manage_draft`), explicit spoken confirmation before submitting (`submit_request`), status checks (`list_recent_requests`), request actions (`decide_request`: `retry` / `force` / `discard`), and a 5-second auto-close after playback finishes. Firebase FCM sends high-priority ring calls or notifications when a build finishes, fails, or is discarded.
+   - **Retry** re-queues a failed/discarded request with standard rules.
+   - **Force** unlocks `protectedPaths`, `pubspec.yaml`, and `AndroidManifest.xml` (optionally with extra notes).
+   - **Cancel / Abort** stops queued or running builds immediately (killing the subprocess group and `cb-test@<id>.service`), or discards an `issue` request and closes it on GitHub.
+6. **Token-burn & crash guards.** Configurable `MAX_ATTEMPTS` (default `2`, `1..5`) and `AGY_TIMEOUT_MINUTES` (default `15`, `1..60`), repeated-error short-circuiting (`failureSignature`), immediate `SIGTERM` abort, and safe startup recovery (only re-queues `pushed_sha IS NOT NULL`).
+7. **Voice & push.** Bidirectional Gemini Live calls (`/api/apps/:slug/voice`) batch ideas with `manage_draft`, confirm aloud before `submit_request` (supports `run_directly`), list statuses (`list_recent_requests`), act on requests (`decide_request`: `retry` / `force` / `discard` / `run_local`), and auto-hangup 5s after playback drains.
 
 ## Endpoints
 
@@ -37,9 +37,10 @@ Personal backend (**Cerebro**) that receives improvement requests from whitelist
 | POST | `/api/login/google` | Google ID token (whitelisted) | Session token and registered apps |
 | GET | `/api/apps` | bearer | Registered apps and latest `main` APK |
 | GET | `/api/apps/:slug/requests` | bearer | Recent requests for an app |
-| POST | `/api/apps/:slug/requests` | bearer | Queue a new request `{ "text": "…", "allowCore"?: boolean }` |
+| POST | `/api/apps/:slug/requests` | bearer | Submit a request `{ "text": "…", "allowCore"?: boolean, "mode"?: "issue" \| "direct" }` |
+| POST | `/api/apps/:slug/requests/:id/run-local` | bearer | Promote a GitHub Issue request to run directly in Cerebro |
 | POST | `/api/apps/:slug/requests/:id/force` | bearer | Force a failed/discarded request `{ "notes"?: "…" }` |
-| POST | `/api/apps/:slug/requests/:id/cancel` | bearer | Cancel a queued request or abort a running build |
+| POST | `/api/apps/:slug/requests/:id/cancel` | bearer | Cancel/discard an issue, queued request, or running build |
 | POST | `/api/apps/:slug/download-link` | bearer | One-time URL (10 min) to download the latest APK |
 | GET | `/api/push/config?app=:slug` | bearer | FCM client config and voice status |
 | POST | `/api/devices/push-token` | bearer | Register FCM token for an app |
@@ -47,15 +48,17 @@ Personal backend (**Cerebro**) that receives improvement requests from whitelist
 | GET | `/api/apps/:slug/calls` | bearer | Recent voice calls for an app |
 | WSS | `/api/apps/:slug/voice` | bearer / `?token=` | Bidirectional Gemini Live voice call |
 
-### Web Console & Public Pages
+### Web Console, Webhooks & Public Pages
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/admin` | cookie | Unified console: composer, Inbox (`Building` / `Failed` / `Done`), `Builds`, `Settings` |
-| POST | `/admin/requests` | cookie | Submit a new idea from the console |
+| POST | `/webhooks/github` | HMAC-SHA256 (`GITHUB_WEBHOOK_SECRET`) | GitHub `push` webhook that enqueues `sync_build` APK builds |
+| GET | `/admin` | cookie | Unified console: composer, Inbox (`Building` / `Issues` / `Failed` / `Done`), `Builds`, `Settings` |
+| POST | `/admin/requests` | cookie | Submit a new idea (Issue by default, or direct via `runDirect=on`) |
+| POST | `/admin/requests/:id/run-local` | cookie | Promote an `issue` request into Cerebro's local worker |
 | POST | `/admin/requests/:id/retry` | cookie | Retry a failed/discarded request without unlocking core |
 | POST | `/admin/requests/:id/force` | cookie | Force a failed/discarded request (core unlocked, optional notes) |
-| POST | `/admin/requests/:id/cancel` | cookie | Cancel a queued request or abort a running build |
+| POST | `/admin/requests/:id/cancel` | cookie | Cancel/abort a queued or running build, or discard+close an Issue |
 | GET | `/admin/builds/:id/apk` | cookie | Download a specific historical build APK |
 | POST | `/admin/builds/:id/revert` | cookie | Queue a `git revert` + rebuild for a published build |
 | POST | `/admin/config` | cookie | Update global agent, models, budgets, retries, timeout, and voice settings |
@@ -66,11 +69,12 @@ Personal backend (**Cerebro**) that receives improvement requests from whitelist
 
 ## Configuration
 
-Copy `.env.example` to `.env`. Key settings:
+Copy `.env.example` to `.env`:
 
-- **HTTP & Auth**: `PORT` (`8791`), `HOST`, `TRUST_PROXY`, `PUBLIC_URL`, `DATA_DIR` (`./data`), `GOOGLE_WEB_CLIENT_ID`, `GOOGLE_WEB_CLIENT_SECRET`, `ALLOWED_EMAILS` (comma-separated; falls back to `ADMIN_EMAILS`).
-- **Worker & Sandbox**: `WORKER_ENABLED` (`1`), `WORKER_POLL_SECONDS` (`15`), `MAX_ATTEMPTS` (`2`, clamped `1..5`), `SANDBOX` (`systemd` or `none`), `SANDBOX_DIR` (`/var/lib/cb-sandbox`).
-- **Coding Agents**: `AGENT_KIND` (`claude` or `agy`), `MONTHLY_BUDGET_USD`, `ANTHROPIC_API_KEY`, `CLAUDE_BIN`, `CLAUDE_MODEL`, `CLAUDE_MAX_BUDGET_USD`, `AGY_BIN`, `AGY_MODEL`, `AGY_EFFORT`, `AGY_TIMEOUT_MINUTES` (`15`, clamped `1..60`), `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`.
+- **HTTP & Auth**: `PORT` (`8791`), `HOST`, `TRUST_PROXY`, `PUBLIC_URL`, `DATA_DIR` (`./data`), `GOOGLE_WEB_CLIENT_ID`, `GOOGLE_WEB_CLIENT_SECRET`, `ALLOWED_EMAILS` (falls back to `ADMIN_EMAILS`).
+- **GitHub Issues & Webhook**: `GITHUB_TOKEN` (fine-grained PAT with `Issues: Read & Write`), `GITHUB_ISSUE_LABEL` (`cerebro-idea`), `GITHUB_WEBHOOK_SECRET` (HMAC-SHA256 secret for `POST /webhooks/github`).
+- **Worker & Sandbox**: `WORKER_ENABLED` (`1`), `WORKER_POLL_SECONDS` (`15`), `MAX_ATTEMPTS` (`2`, `1..5`), `SANDBOX` (`systemd` or `none`), `SANDBOX_DIR` (`/var/lib/cb-sandbox`).
+- **Coding Agents**: `AGENT_KIND` (`claude` or `agy`), `MONTHLY_BUDGET_USD`, `ANTHROPIC_API_KEY`, `CLAUDE_BIN`, `CLAUDE_MODEL`, `CLAUDE_MAX_BUDGET_USD`, `AGY_BIN`, `AGY_MODEL`, `AGY_EFFORT`, `AGY_TIMEOUT_MINUTES` (`15`, `1..60`), `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`.
 - **Voice & Push**: `GEMINI_API_KEY`, `GEMINI_LIVE_MODEL`, `GEMINI_VOICE`, `RING_ON_BUILT`, `RING_ON_FAIL`, `FCM_SERVICE_ACCOUNT_FILE`, `FCM_GOOGLE_SERVICES_FILE`.
 
 ## Run locally
@@ -81,7 +85,7 @@ Requires **Node.js 24+** (uses built-in `node:sqlite`, `node:test`, and native T
 npm install
 npm run typecheck
 npm test
-cp .env.example .env            # set GOOGLE_* and ALLOWED_EMAILS; WORKER_ENABLED=0 to skip worker
+cp .env.example .env            # set GOOGLE_*, ALLOWED_EMAILS, GITHUB_*; WORKER_ENABLED=0 to skip worker
 npm run cli -- app:jeep         # register jeep-obd2
 npm run cli -- app:talkbuddy    # register talkbuddy
 node --env-file=.env src/main.ts

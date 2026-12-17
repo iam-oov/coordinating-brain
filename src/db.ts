@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS requests (
   text         TEXT NOT NULL,
   revert_sha   TEXT,
   pushed_sha   TEXT,
+  issue_number INTEGER,
+  issue_url    TEXT,
   forced       INTEGER NOT NULL DEFAULT 0,
   status       TEXT NOT NULL DEFAULT 'approved',
   reason       TEXT,
@@ -128,9 +130,20 @@ CREATE INDEX IF NOT EXISTS voice_calls_app ON voice_calls(app_slug, created_at D
 
 export const SCHEMA_VERSION = 1;
 
+function ensureRequestColumns(db: Db): void {
+  const cols = new Set(
+    (db.prepare('PRAGMA table_info(requests)').all() as { name: string }[]).map((c) => c.name),
+  );
+  if (!cols.has('issue_number')) db.exec('ALTER TABLE requests ADD COLUMN issue_number INTEGER;');
+  if (!cols.has('issue_url')) db.exec('ALTER TABLE requests ADD COLUMN issue_url TEXT;');
+}
+
 function initializeSchema(db: Db): void {
   const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-  if (current === SCHEMA_VERSION) return;
+  if (current === SCHEMA_VERSION) {
+    ensureRequestColumns(db);
+    return;
+  }
   if (current > 0) {
     throw new Error(`Unsupported database schema version ${current}.`);
   }

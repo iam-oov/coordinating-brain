@@ -32,6 +32,8 @@ import {
   retryAfterSeconds,
   useDownloadToken,
 } from './auth.ts';
+import type { GitHubClient } from './github.ts';
+import { parseGitHubRepo, verifyGitHubWebhookSignature } from './github.ts';
 import type { GoogleAuth, GoogleIdentity } from './google.ts';
 import { authorizeUrl } from './google.ts';
 import type { PushNotifier } from './push/fcm.ts';
@@ -42,6 +44,7 @@ import {
   countRequests,
   createRequest,
   createRevertRequest,
+  createSyncBuildRequest,
   discardRequestById,
   finishVoiceCall,
   forceRequest,
@@ -52,11 +55,13 @@ import {
   getRequest,
   getUsageSummary,
   getVoiceCall,
+  hasBuildOrPendingSyncForSha,
   latestBuild,
   listApps,
   listBuilds,
   listRequests,
   listVoiceCallsForApp,
+  promoteIssueRequest,
   requestUsage,
   resolveAppSettings,
   retryRequestById,
@@ -85,7 +90,7 @@ import {
 } from './web/html.ts';
 import { FAVICON_SVG, ICONS } from './web/icons.ts';
 import { BRAND_MARK, appDetailPage, footer, landingPage, privacyPage, signInButton } from './web/landing.ts';
-import { MAX_LENGTH, MIN_LENGTH } from './worker/moderation.ts';
+import { MAX_LENGTH, MIN_LENGTH, validateRequestText } from './worker/moderation.ts';
 
 const FONTS_DIR = path.join(import.meta.dirname, '..', 'public', 'fonts');
 const SESSION_COOKIE = 'cb_session';
@@ -99,6 +104,7 @@ export interface ServerDeps {
   db: Db;
   google?: GoogleAuth;
   push?: PushNotifier;
+  github?: GitHubClient;
   geminiConnector?: GeminiLiveConnector;
   wakeWorker?: () => void;
   abortWorker?: (requestId: number, reason?: string) => boolean;
@@ -112,6 +118,7 @@ interface ComposerDraft {
   appSlug: string;
   text: string;
   allowCore: boolean;
+  runDirect: boolean;
   error: string;
 }
 
@@ -150,7 +157,11 @@ function isRetryableRequest(r: Request): boolean {
 }
 
 function isCancellableRequest(r: Request): boolean {
-  return r.status === 'approved' || r.status === 'running';
+  return r.status === 'issue' || r.status === 'approved' || r.status === 'running';
+}
+
+function isRunnableLocally(r: Request): boolean {
+  return r.status === 'issue';
 }
 
 function requestJson(db: Db, r: Request) {
@@ -160,11 +171,14 @@ function requestJson(db: Db, r: Request) {
     text: r.text,
     status: r.status,
     statusLabel: API_STATUS_LABEL[r.status] ?? r.status,
+    issueNumber: r.issueNumber,
+    issueUrl: r.issueUrl,
     reason: r.reason ? plainText(r.reason) : r.reason,
     createdAt: r.createdAt,
     finishedAt: r.finishedAt,
     forceable: isForceableRequest(r),
     cancellable: isCancellableRequest(r),
+    runnableLocally: isRunnableLocally(r),
     build: buildJson(buildForRequest(db, r.id)),
   };
 }
@@ -173,7 +187,16 @@ function appJson(db: Db, a: App) {
   return { slug: a.slug, name: a.name, latest: buildJson(latestBuild(db, a.slug)) };
 }
 
-export function buildServer({ config, db, google, push, geminiConnector, wakeWorker, abortWorker }: ServerDeps): FastifyInstance {
+export function buildServer({
+  config,
+  db,
+  google,
+  push,
+  github,
+  geminiConnector,
+  wakeWorker,
+  abortWorker,
+}: ServerDeps): FastifyInstance {
   const app = Fastify({ trustProxy: config.trustProxy, logger: false, bodyLimit: 64 * 1024 });
   const voiceWss = new WebSocketServer({ noServer: true });
 
@@ -205,28 +228,103 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     return a;
   }
 
-  function submitOwnerRequest(
+  async function submitOwnerRequest(
     slug: string,
     text: string,
-    opts?: { allowCore?: boolean; authorEmail?: string; authorName?: string },
+    opts?: { allowCore?: boolean; mode?: 'issue' | 'direct'; authorEmail?: string; authorName?: string },
   ) {
+    const checked = validateRequestText(text);
+    if (!checked.ok) return { ok: false as const, error: checked.error };
+    const targetApp = getApp(db, slug);
+    if (!targetApp) return { ok: false as const, error: 'Esa app no existe.' };
+    const effectiveMode = opts?.mode ?? (github?.enabled ? 'issue' : 'direct');
+    if (effectiveMode === 'issue') {
+      if (!github?.enabled) {
+        return { ok: false as const, error: 'GitHub Issues no está configurado (falta GITHUB_TOKEN).' };
+      }
+      let issue: { number: number; url: string };
+      try {
+        issue = await github.createIssue({
+          repoUrl: targetApp.repoUrl,
+          appName: targetApp.name,
+          text: checked.text,
+          authorEmail: opts?.authorEmail ?? null,
+          authorName: opts?.authorName ?? null,
+          allowCore: opts?.allowCore === true,
+          label: config.github.issueLabel,
+        });
+      } catch (e) {
+        return { ok: false as const, error: `No se pudo crear el issue en GitHub: ${(e as Error).message}` };
+      }
+      const created = createRequest(db, {
+        appSlug: slug,
+        text: checked.text,
+        authorEmail: opts?.authorEmail ?? null,
+        authorName: opts?.authorName ?? null,
+        forced: opts?.allowCore === true,
+        status: 'issue',
+        issueNumber: issue.number,
+        issueUrl: issue.url,
+      });
+      if (created.ok) appendLog(db, created.request.id, `Issue #${issue.number} creado en GitHub (${issue.url})`);
+      return created;
+    }
     const created = createRequest(db, {
       appSlug: slug,
-      text,
+      text: checked.text,
       authorEmail: opts?.authorEmail ?? null,
       authorName: opts?.authorName ?? null,
       forced: opts?.allowCore === true,
+      status: 'approved',
     });
     if (created.ok) wakeWorker?.();
     return created;
   }
 
-  function cancelOwnerRequest(id: number, reason = 'Cancelada por el dueño.'): boolean {
+  async function runOwnerRequestLocally(id: number, opts?: { allowCore?: boolean }): Promise<boolean> {
+    const target = getRequest(db, id);
+    if (!target || target.status !== 'issue') return false;
+    const promoted = promoteIssueRequest(db, id, opts);
+    if (!promoted) return false;
+    appendLog(db, id, 'Promovida por el dueño para ejecución directa en Cerebro.');
+    if (target.issueNumber && github?.enabled) {
+      const targetApp = getApp(db, target.appSlug);
+      if (targetApp) {
+        try {
+          await github.markHandledByCerebro(
+            targetApp.repoUrl,
+            target.issueNumber,
+            `Tomada directamente por el worker de Cerebro (solicitud #${id}).`,
+          );
+        } catch (e) {
+          appendLog(db, id, `Aviso: no se pudo etiquetar el issue #${target.issueNumber} en GitHub: ${(e as Error).message}`);
+        }
+      }
+    }
+    wakeWorker?.();
+    return true;
+  }
+
+  async function cancelOwnerRequest(id: number, reason = 'Cancelada por el dueño.'): Promise<boolean> {
+    const target = getRequest(db, id);
+    if (!target) return false;
     const cleanReason = reason.trim().slice(0, 200) || 'Cancelada por el dueño.';
     const changed = discardRequestById(db, id, cleanReason);
     if (!changed) return false;
     appendLog(db, id, cleanReason);
     abortWorker?.(id, cleanReason);
+    if (target.status === 'issue' && target.issueNumber && github?.enabled) {
+      const targetApp = getApp(db, target.appSlug);
+      if (targetApp) {
+        try {
+          await github.markHandledByCerebro(targetApp.repoUrl, target.issueNumber, `Descartada desde Cerebro: ${cleanReason}`, {
+            close: true,
+          });
+        } catch (e) {
+          appendLog(db, id, `Aviso: no se pudo cerrar el issue #${target.issueNumber} en GitHub: ${(e as Error).message}`);
+        }
+      }
+    }
     return true;
   }
 
@@ -254,6 +352,64 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   });
 
   app.get('/health', async () => ({ ok: true }));
+
+  app.register(async (webhookApp) => {
+    webhookApp.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body, done) => {
+      done(null, body);
+    });
+
+    webhookApp.post('/webhooks/github', async (req, reply) => {
+      if (!config.github.webhookSecret) {
+        return reply.code(503).send({ error: 'GitHub webhook is not configured.' });
+      }
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ''), 'utf8');
+      const sig = typeof req.headers['x-hub-signature-256'] === 'string' ? req.headers['x-hub-signature-256'] : undefined;
+      if (!verifyGitHubWebhookSignature(rawBody, sig, config.github.webhookSecret)) {
+        return reply.code(401).send({ error: 'Invalid webhook signature.' });
+      }
+      const event = typeof req.headers['x-github-event'] === 'string' ? req.headers['x-github-event'] : '';
+      if (event === 'ping') return { ok: true, pong: true };
+      if (event !== 'push') return { ok: true, ignored: event || 'unsupported_event' };
+
+      let payload: {
+        ref?: string;
+        after?: string;
+        deleted?: boolean;
+        repository?: { full_name?: string };
+        head_commit?: { message?: string };
+      };
+      try {
+        payload = JSON.parse(rawBody.toString('utf8')) as typeof payload;
+      } catch {
+        return reply.code(400).send({ error: 'Invalid JSON payload.' });
+      }
+
+      if (payload.deleted) return { ok: true, ignored: 'branch_deleted' };
+      const fullName = payload.repository?.full_name?.trim().toLowerCase();
+      const sha = typeof payload.after === 'string' ? payload.after.trim() : '';
+      if (!fullName || !/^[0-9a-f]{40}$/i.test(sha) || /^0+$/.test(sha)) {
+        return { ok: true, ignored: 'no_commit' };
+      }
+      const targetApp = listApps(db).find((a) => parseGitHubRepo(a.repoUrl)?.fullName.toLowerCase() === fullName);
+      if (!targetApp) return { ok: true, ignored: 'unknown_repo' };
+      if (payload.ref !== `refs/heads/${targetApp.branch}`) {
+        return { ok: true, ignored: 'other_branch' };
+      }
+      if (hasBuildOrPendingSyncForSha(db, targetApp.slug, sha)) {
+        return { ok: true, ignored: 'already_built' };
+      }
+
+      const subject = payload.head_commit?.message?.split('\n')[0]?.trim() || `Sync build ${sha.slice(0, 7)}`;
+      const created = createSyncBuildRequest(db, {
+        appSlug: targetApp.slug,
+        sha,
+        text: subject,
+      });
+      appendLog(db, created.id, `Webhook push recibido para ${fullName}@${targetApp.branch} (${sha.slice(0, 7)})`);
+      wakeWorker?.();
+      return reply.code(202).send({ ok: true, requestId: created.id, appSlug: targetApp.slug, sha });
+    });
+  });
 
   const FONT_FILES = new Set(['bricolage-grotesque-latin.woff2', 'bricolage-grotesque-latin-ext.woff2']);
   app.get<{ Params: { file: string } }>('/fonts/:file', async (req, reply) => {
@@ -351,15 +507,32 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     const s = apiSession(req, reply);
     if (!s) return reply;
     if (!existingApp(req.params.slug, reply)) return reply;
-    const body = (req.body ?? {}) as { text?: unknown; allowCore?: unknown };
+    const body = (req.body ?? {}) as { text?: unknown; allowCore?: unknown; mode?: unknown };
     const text = String(body.text ?? '');
-    const res = submitOwnerRequest(req.params.slug, text, {
+    const mode = body.mode === 'direct' || body.mode === 'issue' ? body.mode : undefined;
+    const res = await submitOwnerRequest(req.params.slug, text, {
       allowCore: body.allowCore === true,
+      mode,
       authorEmail: s.email,
       authorName: s.name,
     });
     if (!res.ok) return reply.code(400).send({ error: res.error });
     return reply.code(201).send({ request: requestJson(db, res.request) });
+  });
+
+  app.post<{ Params: { slug: string; id: string } }>('/api/apps/:slug/requests/:id/run-local', async (req, reply) => {
+    if (!apiSession(req, reply)) return reply;
+    if (!existingApp(req.params.slug, reply)) return reply;
+    const id = Number(req.params.id);
+    const target = Number.isInteger(id) ? getRequest(db, id) : null;
+    if (!target || target.appSlug !== req.params.slug) {
+      return reply.code(404).send({ error: 'Solicitud no encontrada.' });
+    }
+    const allowCore = (req.body as { allowCore?: unknown } | undefined)?.allowCore === true;
+    if (!(await runOwnerRequestLocally(id, { allowCore }))) {
+      return reply.code(400).send({ error: 'Esta solicitud no está en estado Issue.' });
+    }
+    return { request: requestJson(db, getRequest(db, id)!) };
   });
 
   app.post<{ Params: { slug: string; id: string } }>('/api/apps/:slug/requests/:id/force', async (req, reply) => {
@@ -391,7 +564,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
       return reply.code(400).send({ error: 'Esta solicitud no se puede cancelar en su estado actual.' });
     }
     const reason = String((req.body as { reason?: unknown } | undefined)?.reason ?? '').trim();
-    if (!cancelOwnerRequest(id, reason || 'Cancelada por el dueño.')) {
+    if (!(await cancelOwnerRequest(id, reason || 'Cancelada por el dueño.'))) {
       return reply.code(400).send({ error: 'Esta solicitud no se puede cancelar en su estado actual.' });
     }
     return { request: requestJson(db, getRequest(db, id)!) };
@@ -477,6 +650,8 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
         callerName: session.name,
         incomingCallId,
         submitRequest: submitOwnerRequest,
+        runRequestLocally: runOwnerRequestLocally,
+        cancelRequest: cancelOwnerRequest,
         wakeWorker,
         abortWorker,
         connector: geminiConnector,
@@ -557,7 +732,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   });
 
   type AdminView = 'inbox' | 'builds' | 'settings';
-  type AdminBox = 'building' | 'failed' | 'done';
+  type AdminBox = 'building' | 'issues' | 'failed' | 'done';
 
   const ADMIN_VIEWS: { key: AdminView; label: string }[] = [
     { key: 'inbox', label: 'Inbox' },
@@ -566,6 +741,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   ];
   const BOXES: { key: AdminBox; label: string; statuses: RequestStatus[] }[] = [
     { key: 'building', label: 'Building', statuses: ['approved', 'running'] },
+    { key: 'issues', label: 'Issues', statuses: ['issue'] },
     { key: 'failed', label: 'Failed', statuses: ['failed'] },
     { key: 'done', label: 'Done', statuses: ['built', 'failed', 'discarded'] },
   ];
@@ -604,11 +780,13 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     return qs ? `/admin?${qs}` : '/admin';
   }
 
-  function pickBox(query: { box?: string; hist?: string; shown?: string }, building: number): AdminBox {
+  function pickBox(query: { box?: string; hist?: string; shown?: string }, building: number, issuesCount: number): AdminBox {
     const asked = BOXES.find((b) => b.key === query.box);
     if (asked) return asked.key;
     if (query.hist !== undefined || query.shown !== undefined) return 'done';
-    return building ? 'building' : 'done';
+    if (building) return 'building';
+    if (issuesCount) return 'issues';
+    return 'done';
   }
 
   function adminPage(title: string, shell: AdminShell, body: Raw, refreshSec?: number): string {
@@ -619,6 +797,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     const r = getRequest(db, b.requestId);
     if (!r) return `Version ${b.versionCode}`;
     if (r.kind === 'revert') return `Undoes change ${r.revertSha?.slice(0, 7) ?? ''}`.trim();
+    if (r.kind === 'sync_build') return r.text;
     if (!r.authorEmail) return 'Base version, built by hand';
     return r.text;
   }
@@ -641,6 +820,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     const appSlug = draft ? undefined : current?.slug;
     const view = draft ? 'inbox' : (ADMIN_VIEWS.find((v) => v.key === query.view)?.key ?? 'inbox');
     const building = countRequests(db, { appSlug, statuses: BOXES[0].statuses });
+    const issuesCount = countRequests(db, { appSlug, statuses: ['issue'] });
     const failedCount = countRequests(db, { appSlug, statuses: ['failed'] });
     const settings = getBrainSettings(db, config);
     const usage = getUsageSummary(db, config);
@@ -649,7 +829,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     if (view === 'builds') return adminPage('Builds · Cerebro', shell, adminBuildsView(current ? [current] : apps));
     if (view === 'settings') return adminPage('Settings · Cerebro', shell, adminSettingsView(settings, usage, apps, query.saved === '1'));
 
-    const box = pickBox(query, building);
+    const box = pickBox(query, building, issuesCount);
     const activeBox = BOXES.find((b) => b.key === box)!;
     const histFilter = HISTORY_FILTERS.find((f) => f.key === query.hist) ?? HISTORY_FILTERS[0];
     const shown = Math.min(Math.max(Number(query.shown) || HISTORY_PAGE, HISTORY_PAGE), 500);
@@ -677,9 +857,11 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
             (b) => html`<a href="${adminHref({ app: appSlug, box: b.key })}" aria-current="${b.key === box ? 'true' : 'false'}">${b.label}${
               b.key === 'building' && building
                 ? html`<span class="count quiet">${building}</span>`
-                : b.key === 'failed' && failedCount
-                  ? html`<span class="count bad">${failedCount}</span>`
-                  : ''
+                : b.key === 'issues' && issuesCount
+                  ? html`<span class="count quiet">${issuesCount}</span>`
+                  : b.key === 'failed' && failedCount
+                    ? html`<span class="count bad">${failedCount}</span>`
+                    : ''
             }</a>`,
           )}</nav>
           ${box === 'done'
@@ -689,7 +871,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
             : ''}
           ${items.length
             ? html`<ul class="req-list">${items.map((r) => inboxRow(r, adminHref({ ...link, id: r.id }), r.id === selected?.id))}</ul>`
-            : html`<p class="list-empty">${box === 'building' ? 'Nothing is queued or building.' : box === 'failed' ? 'No failed requests.' : 'No finished requests yet.'}</p>`}
+            : html`<p class="list-empty">${box === 'building' ? 'Nothing is queued or building.' : box === 'issues' ? 'No open GitHub issues.' : box === 'failed' ? 'No failed requests.' : 'No finished requests yet.'}</p>`}
           ${box === 'done' && items.length < total
             ? html`<div class="more-row"><span>Showing ${items.length} of ${total}</span>
                 <a class="button secondary small" href="${adminHref({ ...link, shown: shown + HISTORY_PAGE })}">${ICONS.more}Show older</a></div>`
@@ -705,7 +887,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
         </section>
         <article class="inbox-pane" aria-label="${selected ? `Request ${selected.id}` : 'No request selected'}">
           <a class="pane-back" href="${adminHref(link)}">${ICONS.arrowLeft}${activeBox.label}</a>
-          ${selected ? requestPane(selected) : html`<div class="pane-empty">${ICONS.check}<p>${box === 'building' ? 'Nothing is queued or building.' : box === 'failed' ? 'No failed requests.' : 'Nothing here yet. Send a new idea on the left.'}</p></div>`}
+          ${selected ? requestPane(selected) : html`<div class="pane-empty">${ICONS.check}<p>${box === 'building' ? 'Nothing is queued or building.' : box === 'issues' ? 'No open GitHub issues.' : box === 'failed' ? 'No failed requests.' : 'Nothing here yet. Send a new idea on the left.'}</p></div>`}
         </article>
       </div>`,
       refresh,
@@ -726,8 +908,11 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
         <textarea id="idea-text" name="text" rows="4" minlength="${MIN_LENGTH}" maxlength="${MAX_LENGTH}" required
           placeholder="Describe the feature or bug fix for main…">${draft?.text ?? ''}</textarea>
         <label class="check-line"><input type="checkbox" name="allowCore" value="on" ${draft?.allowCore ? 'checked' : ''}> Unlock protected core &amp; dependencies</label>
+        ${github?.enabled
+          ? html`<label class="check-line"><input type="checkbox" name="runDirect" value="on" ${draft?.runDirect ? 'checked' : ''}> Run directly in Cerebro (skip Idea Judge)</label>`
+          : ''}
         ${draft ? html`<p class="error" role="alert">${errorMessage(draft.error)}</p>` : ''}
-        <button type="submit">${ICONS.send}Queue idea</button>
+        <button type="submit">${ICONS.send}${github?.enabled ? 'Send idea' : 'Queue idea'}</button>
       </form>
     </details>`;
   }
@@ -857,6 +1042,9 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   function requestFacts(r: Request) {
     const appInfo = getApp(db, r.appSlug);
     const facts: [string, unknown][] = [['Branch', appInfo?.branch ?? 'main']];
+    if (r.issueNumber && r.issueUrl) {
+      facts.push(['GitHub Issue', html`<a href="${r.issueUrl}" target="_blank" rel="noopener noreferrer">#${r.issueNumber}</a>`]);
+    }
     facts.push(['Requested', timeTag(r.createdAt, 'date')]);
     if (r.finishedAt) facts.push(['Finished', timeTag(r.finishedAt, 'date')]);
     const attempt = [...r.log.matchAll(/Intento (\d+)\/(\d+)/g)].at(-1);
@@ -887,15 +1075,30 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
 
   function decisionBar(r: Request) {
     const parts = [
+      isRunnableLocally(r) ? runLocalDecision(r) : '',
       isRetryableRequest(r) ? retryDecision(r) : '',
       isForceableRequest(r) ? forceDecision(r) : '',
       isCancellableRequest(r) ? cancelDecision(r) : '',
-      isCancellableRequest(r)
+      r.status === 'approved' || r.status === 'running'
         ? html`<p class="decision-wait">${r.status === 'running' ? 'Building now.' : 'Queued.'} This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>`
         : '',
     ].filter(Boolean);
     if (!parts.length) return '';
     return html`<div class="decision-bar">${parts}</div>`;
+  }
+
+  function runLocalDecision(r: Request) {
+    return html`<div class="decision">
+      <div class="decision-text">
+        <strong>Run #${r.id} directly in Cerebro?</strong>
+        <span>Moves this GitHub Issue into Cerebro’s local worker right now (bypassing Idea Judge / Orca) and labels the issue as handled by Cerebro.</span>
+      </div>
+      <div class="decision-actions">
+        <form method="post" action="/admin/requests/${r.id}/run-local">
+          <button>${ICONS.bolt}Run in Cerebro</button>
+        </form>
+      </div>
+    </div>`;
   }
 
   function retryDecision(r: Request) {
@@ -914,13 +1117,14 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
 
   function cancelDecision(r: Request) {
     const running = r.status === 'running';
+    const isIssue = r.status === 'issue';
     return html`<details class="confirm force"><summary>
-        <span class="decision-text"><strong>${running ? `Abort #${r.id}?` : `Cancel #${r.id}?`}</strong>
-          <span>${running ? 'Stops the active agent/build process immediately and marks this request as discarded.' : 'Removes this queued request before the worker starts it.'}</span></span>
-        <span class="button danger">${ICONS.x}${running ? `Abort #${r.id}…` : `Cancel #${r.id}…`}</span></summary>
-      <p>${running ? `This kills the running agent/build process immediately and marks #${r.id} as discarded so no more quota is spent.` : `This removes #${r.id} from the queue and marks it as discarded.`}</p>
+        <span class="decision-text"><strong>${running ? `Abort #${r.id}?` : isIssue ? `Discard #${r.id}?` : `Cancel #${r.id}?`}</strong>
+          <span>${running ? 'Stops the active agent/build process immediately and marks this request as discarded.' : isIssue ? 'Marks this idea discarded and closes its GitHub Issue.' : 'Removes this queued request before the worker starts it.'}</span></span>
+        <span class="button danger">${ICONS.x}${running ? `Abort #${r.id}…` : isIssue ? `Discard #${r.id}…` : `Cancel #${r.id}…`}</span></summary>
+      <p>${running ? `This kills the running agent/build process immediately and marks #${r.id} as discarded so no more quota is spent.` : isIssue ? `This marks #${r.id} as discarded and closes GitHub Issue #${r.issueNumber ?? ''}.` : `This removes #${r.id} from the queue and marks it as discarded.`}</p>
       <form method="post" action="/admin/requests/${r.id}/cancel">
-        <button class="danger">${ICONS.x}${running ? `Confirm abort #${r.id}` : `Confirm cancel #${r.id}`}</button>
+        <button class="danger">${ICONS.x}${running ? `Confirm abort #${r.id}` : isIssue ? `Confirm discard #${r.id}` : `Confirm cancel #${r.id}`}</button>
       </form>
     </details>`;
   }
@@ -1147,19 +1351,26 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
   app.post('/admin/requests', async (req, reply) => {
     const s = webSession(req);
     if (!s) return reply.code(403).send('Forbidden');
-    const body = (req.body ?? {}) as { app?: unknown; text?: unknown; allowCore?: unknown };
+    const body = (req.body ?? {}) as { app?: unknown; text?: unknown; allowCore?: unknown; runDirect?: unknown };
     const slug = String(body.app ?? '');
     const text = String(body.text ?? '');
     const allowCore = body.allowCore === 'on';
+    const runDirect = body.runDirect === 'on';
     if (!getApp(db, slug)) return reply.code(404).send('App not found');
-    const res = submitOwnerRequest(slug, text, { allowCore, authorEmail: s.email, authorName: s.name });
+    const res = await submitOwnerRequest(slug, text, {
+      allowCore,
+      mode: runDirect ? 'direct' : undefined,
+      authorEmail: s.email,
+      authorName: s.name,
+    });
     if (!res.ok) {
       return reply
         .code(400)
         .type('text/html; charset=utf-8')
-        .send(renderConsole({ app: slug }, { appSlug: slug, text, allowCore, error: res.error }));
+        .send(renderConsole({ app: slug }, { appSlug: slug, text, allowCore, runDirect, error: res.error }));
     }
-    return reply.redirect(adminHref({ app: slug, box: 'building', id: res.request.id }), 303);
+    const targetBox: AdminBox = res.request.status === 'issue' ? 'issues' : 'building';
+    return reply.redirect(adminHref({ app: slug, box: targetBox, id: res.request.id }), 303);
   });
 
   for (const favRoute of ['/admin/apps/:slug/favorite', '/apks/:slug/favorite']) {
@@ -1189,7 +1400,6 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
       effortRaw === 'max'
         ? effortRaw
         : undefined;
-    const ringOnFailRaw = body.ringOnFail ?? body.ringOnReviewOrFail;
     saveBrainSettings(db, {
       agent,
       claudeModel: pickAllowed(body.claudeModel, allowedClaudeModels(config)),
@@ -1200,7 +1410,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
       maxAttempts: body.maxAttempts !== undefined ? Number(body.maxAttempts) : undefined,
       monthlyBudgetUsd: body.monthlyBudgetUsd !== undefined ? Number(body.monthlyBudgetUsd) : undefined,
       ringOnBuilt: body.ringOnBuilt === '1' ? true : body.ringOnBuilt === '0' ? false : undefined,
-      ringOnFail: ringOnFailRaw === '1' ? true : ringOnFailRaw === '0' ? false : undefined,
+      ringOnFail: body.ringOnFail === '1' ? true : body.ringOnFail === '0' ? false : undefined,
       geminiLiveModel: pickAllowed(body.geminiLiveModel, allowedGeminiLiveModels(config)),
       geminiVoice: pickAllowed(body.geminiVoice, allowedGeminiVoices(config)),
     });
@@ -1241,11 +1451,20 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     return reply.redirect('/admin', 303);
   });
 
+  app.post<{ Params: { id: string } }>('/admin/requests/:id/run-local', async (req, reply) => {
+    if (!webSession(req)) return reply.code(403).send('Forbidden');
+    const id = Number(req.params.id);
+    if (Number.isInteger(id) && (await runOwnerRequestLocally(id))) {
+      return reply.redirect(adminHref({ box: 'building', id }), 303);
+    }
+    return reply.redirect('/admin', 303);
+  });
+
   app.post<{ Params: { id: string } }>('/admin/requests/:id/cancel', async (req, reply) => {
     if (!webSession(req)) return reply.code(403).send('Forbidden');
     const id = Number(req.params.id);
     const target = Number.isInteger(id) ? getRequest(db, id) : null;
-    if (target && isCancellableRequest(target) && cancelOwnerRequest(id, 'Cancelada por el dueño.')) {
+    if (target && isCancellableRequest(target) && (await cancelOwnerRequest(id, 'Cancelada por el dueño.'))) {
       return reply.redirect(adminHref({ box: 'done', id }), 303);
     }
     return reply.redirect('/admin', 303);
