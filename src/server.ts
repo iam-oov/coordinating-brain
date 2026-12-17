@@ -7,6 +7,10 @@ import { WebSocketServer } from 'ws';
 
 import type { AgentKind, AgyConfig, Config } from './config.ts';
 import {
+  MAX_AGY_TIMEOUT_MINUTES,
+  MAX_MAX_ATTEMPTS,
+  MIN_AGY_TIMEOUT_MINUTES,
+  MIN_MAX_ATTEMPTS,
   allowedAgyModels,
   allowedClaudeModels,
   allowedGeminiLiveModels,
@@ -38,6 +42,7 @@ import {
   countRequests,
   createRequest,
   createRevertRequest,
+  discardRequestById,
   finishVoiceCall,
   forceRequest,
   getApp,
@@ -54,6 +59,7 @@ import {
   listVoiceCallsForApp,
   requestUsage,
   resolveAppSettings,
+  retryRequestById,
   saveAppSettingsOverride,
   saveBrainSettings,
   setFavorite,
@@ -95,6 +101,7 @@ export interface ServerDeps {
   push?: PushNotifier;
   geminiConnector?: GeminiLiveConnector;
   wakeWorker?: () => void;
+  abortWorker?: (requestId: number, reason?: string) => boolean;
 }
 
 type LoginOutcome =
@@ -138,6 +145,14 @@ function isForceableRequest(r: Request): boolean {
   return r.kind === 'change' && (r.status === 'failed' || r.status === 'discarded');
 }
 
+function isRetryableRequest(r: Request): boolean {
+  return r.status === 'failed' || r.status === 'discarded';
+}
+
+function isCancellableRequest(r: Request): boolean {
+  return r.status === 'approved' || r.status === 'running';
+}
+
 function requestJson(db: Db, r: Request) {
   return {
     id: r.id,
@@ -149,6 +164,7 @@ function requestJson(db: Db, r: Request) {
     createdAt: r.createdAt,
     finishedAt: r.finishedAt,
     forceable: isForceableRequest(r),
+    cancellable: isCancellableRequest(r),
     build: buildJson(buildForRequest(db, r.id)),
   };
 }
@@ -157,7 +173,7 @@ function appJson(db: Db, a: App) {
   return { slug: a.slug, name: a.name, latest: buildJson(latestBuild(db, a.slug)) };
 }
 
-export function buildServer({ config, db, google, push, geminiConnector, wakeWorker }: ServerDeps): FastifyInstance {
+export function buildServer({ config, db, google, push, geminiConnector, wakeWorker, abortWorker }: ServerDeps): FastifyInstance {
   const app = Fastify({ trustProxy: config.trustProxy, logger: false, bodyLimit: 64 * 1024 });
   const voiceWss = new WebSocketServer({ noServer: true });
 
@@ -203,6 +219,15 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     });
     if (created.ok) wakeWorker?.();
     return created;
+  }
+
+  function cancelOwnerRequest(id: number, reason = 'Cancelada por el dueño.'): boolean {
+    const cleanReason = reason.trim().slice(0, 200) || 'Cancelada por el dueño.';
+    const changed = discardRequestById(db, id, cleanReason);
+    if (!changed) return false;
+    appendLog(db, id, cleanReason);
+    abortWorker?.(id, cleanReason);
+    return true;
   }
 
   function blockedError(ip: string): string | null {
@@ -354,6 +379,24 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     return { request: requestJson(db, getRequest(db, id)!) };
   });
 
+  app.post<{ Params: { slug: string; id: string } }>('/api/apps/:slug/requests/:id/cancel', async (req, reply) => {
+    if (!apiSession(req, reply)) return reply;
+    if (!existingApp(req.params.slug, reply)) return reply;
+    const id = Number(req.params.id);
+    const target = Number.isInteger(id) ? getRequest(db, id) : null;
+    if (!target || target.appSlug !== req.params.slug) {
+      return reply.code(404).send({ error: 'Solicitud no encontrada.' });
+    }
+    if (!isCancellableRequest(target)) {
+      return reply.code(400).send({ error: 'Esta solicitud no se puede cancelar en su estado actual.' });
+    }
+    const reason = String((req.body as { reason?: unknown } | undefined)?.reason ?? '').trim();
+    if (!cancelOwnerRequest(id, reason || 'Cancelada por el dueño.')) {
+      return reply.code(400).send({ error: 'Esta solicitud no se puede cancelar en su estado actual.' });
+    }
+    return { request: requestJson(db, getRequest(db, id)!) };
+  });
+
   app.post<{ Params: { slug: string } }>('/api/apps/:slug/download-link', async (req, reply) => {
     if (!apiSession(req, reply)) return reply;
     const a = existingApp(req.params.slug, reply);
@@ -435,6 +478,7 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
         incomingCallId,
         submitRequest: submitOwnerRequest,
         wakeWorker,
+        abortWorker,
         connector: geminiConnector,
       });
     });
@@ -843,13 +887,42 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
 
   function decisionBar(r: Request) {
     const parts = [
+      isRetryableRequest(r) ? retryDecision(r) : '',
       isForceableRequest(r) ? forceDecision(r) : '',
-      r.status === 'approved' || r.status === 'running'
+      isCancellableRequest(r) ? cancelDecision(r) : '',
+      isCancellableRequest(r)
         ? html`<p class="decision-wait">${r.status === 'running' ? 'Building now.' : 'Queued.'} This page refreshes every ${ADMIN_REFRESH_SEC} s, except while you type.</p>`
         : '',
     ].filter(Boolean);
     if (!parts.length) return '';
     return html`<div class="decision-bar">${parts}</div>`;
+  }
+
+  function retryDecision(r: Request) {
+    return html`<div class="decision">
+      <div class="decision-text">
+        <strong>Retry #${r.id}?</strong>
+        <span>Queues it again with the current rules, without unlocking the protected core or dependencies.</span>
+      </div>
+      <div class="decision-actions">
+        <form method="post" action="/admin/requests/${r.id}/retry">
+          <button class="secondary">${ICONS.undo}Retry #${r.id}</button>
+        </form>
+      </div>
+    </div>`;
+  }
+
+  function cancelDecision(r: Request) {
+    const running = r.status === 'running';
+    return html`<details class="confirm force"><summary>
+        <span class="decision-text"><strong>${running ? `Abort #${r.id}?` : `Cancel #${r.id}?`}</strong>
+          <span>${running ? 'Stops the active agent/build process immediately and marks this request as discarded.' : 'Removes this queued request before the worker starts it.'}</span></span>
+        <span class="button danger">${ICONS.x}${running ? `Abort #${r.id}…` : `Cancel #${r.id}…`}</span></summary>
+      <p>${running ? `This kills the running agent/build process immediately and marks #${r.id} as discarded so no more quota is spent.` : `This removes #${r.id} from the queue and marks it as discarded.`}</p>
+      <form method="post" action="/admin/requests/${r.id}/cancel">
+        <button class="danger">${ICONS.x}${running ? `Confirm abort #${r.id}` : `Confirm cancel #${r.id}`}</button>
+      </form>
+    </details>`;
   }
 
   function forceDecision(r: Request) {
@@ -981,6 +1054,14 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
             </label>
             <label>Effort
               <select name="agyEffort">${efforts.map((e) => option(e, e, settings.agyEffort === e))}</select>
+            </label>
+            <label>Timeout (min)
+              <input name="agyTimeoutMinutes" type="number" step="1" min="${MIN_AGY_TIMEOUT_MINUTES}" max="${MAX_AGY_TIMEOUT_MINUTES}" value="${settings.agyTimeoutMinutes}">
+            </label>
+          </div>
+          <div class="form-grid agent-fields">
+            <label>Max attempts per request
+              <input name="maxAttempts" type="number" step="1" min="${MIN_MAX_ATTEMPTS}" max="${MAX_MAX_ATTEMPTS}" value="${settings.maxAttempts}">
             </label>
           </div>
         </section>
@@ -1115,6 +1196,8 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
       claudeMaxBudgetUsd: body.claudeMaxBudgetUsd !== undefined ? Number(body.claudeMaxBudgetUsd) : undefined,
       agyModel: pickAllowed(body.agyModel, allowedAgyModels(config)),
       agyEffort,
+      agyTimeoutMinutes: body.agyTimeoutMinutes !== undefined ? Number(body.agyTimeoutMinutes) : undefined,
+      maxAttempts: body.maxAttempts !== undefined ? Number(body.maxAttempts) : undefined,
       monthlyBudgetUsd: body.monthlyBudgetUsd !== undefined ? Number(body.monthlyBudgetUsd) : undefined,
       ringOnBuilt: body.ringOnBuilt === '1' ? true : body.ringOnBuilt === '0' ? false : undefined,
       ringOnFail: ringOnFailRaw === '1' ? true : ringOnFailRaw === '0' ? false : undefined,
@@ -1143,6 +1226,27 @@ export function buildServer({ config, db, google, push, geminiConnector, wakeWor
     if (forceRequest(db, id, { notes })) {
       appendLog(db, id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
       wakeWorker?.();
+    }
+    return reply.redirect('/admin', 303);
+  });
+
+  app.post<{ Params: { id: string } }>('/admin/requests/:id/retry', async (req, reply) => {
+    if (!webSession(req)) return reply.code(403).send('Forbidden');
+    const id = Number(req.params.id);
+    if (retryRequestById(db, id)) {
+      appendLog(db, id, 'Reencolada por el dueño.');
+      wakeWorker?.();
+      return reply.redirect(adminHref({ box: 'building', id }), 303);
+    }
+    return reply.redirect('/admin', 303);
+  });
+
+  app.post<{ Params: { id: string } }>('/admin/requests/:id/cancel', async (req, reply) => {
+    if (!webSession(req)) return reply.code(403).send('Forbidden');
+    const id = Number(req.params.id);
+    const target = Number.isInteger(id) ? getRequest(db, id) : null;
+    if (target && isCancellableRequest(target) && cancelOwnerRequest(id, 'Cancelada por el dueño.')) {
+      return reply.redirect(adminHref({ box: 'done', id }), 303);
     }
     return reply.redirect('/admin', 303);
   });

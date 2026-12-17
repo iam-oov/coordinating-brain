@@ -48,7 +48,7 @@ test('Console config dashboard saves global & per-app settings and displays usag
     method: 'POST',
     url: '/admin/config',
     headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
-    payload: 'agent=agy&claudeModel=claude-sonnet-5-5&claudeMaxBudgetUsd=4&agyModel=gemini-4-carbon-high&agyEffort=medium&monthlyBudgetUsd=80&ringOnBuilt=1&ringOnFail=0',
+    payload: 'agent=agy&claudeModel=claude-sonnet-5-5&claudeMaxBudgetUsd=4&agyModel=gemini-4-carbon-high&agyEffort=medium&agyTimeoutMinutes=12&maxAttempts=3&monthlyBudgetUsd=80&ringOnBuilt=1&ringOnFail=0',
   });
   assert.equal(postGlobal.statusCode, 303);
 
@@ -57,8 +57,26 @@ test('Console config dashboard saves global & per-app settings and displays usag
   assert.equal(saved.claudeModel, 'claude-sonnet-5-5');
   assert.equal(saved.agyModel, 'gemini-4-carbon-high');
   assert.equal(saved.agyEffort, 'medium');
+  assert.equal(saved.agyTimeoutMinutes, 12);
+  assert.equal(saved.maxAttempts, 3);
   assert.equal(saved.monthlyBudgetUsd, 80);
   assert.equal(saved.ringOnFail, false);
+
+  // Out-of-range maxAttempts and agyTimeoutMinutes are clamped server-side
+  await server.inject({
+    method: 'POST',
+    url: '/admin/config',
+    headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'agyTimeoutMinutes=999&maxAttempts=99',
+  });
+  assert.equal(getBrainSettings(db, config).agyTimeoutMinutes, 60);
+  assert.equal(getBrainSettings(db, config).maxAttempts, 5);
+  await server.inject({
+    method: 'POST',
+    url: '/admin/config',
+    headers: { cookie: sessionCookie, 'content-type': 'application/x-www-form-urlencoded' },
+    payload: 'agyTimeoutMinutes=12&maxAttempts=3',
+  });
 
   // Invalid / typo model strings must be ignored by server-side validation
   const postInvalidGlobal = await server.inject({
@@ -121,6 +139,8 @@ test('Console config dashboard saves global & per-app settings and displays usag
   assert.ok(adminHtml.body.includes('<select name="agyModel">'));
   assert.ok(adminHtml.body.includes('<select name="geminiLiveModel">'));
   assert.ok(adminHtml.body.includes('<select name="model" data-ov-model>'));
+  assert.ok(adminHtml.body.includes('name="agyTimeoutMinutes"'));
+  assert.ok(adminHtml.body.includes('name="maxAttempts"'));
   assert.doesNotMatch(adminHtml.body, /<datalist|<input[^>]+name="(claudeModel|agyModel|geminiLiveModel|model)"/);
   assert.doesNotMatch(adminHtml.body, /autoApprove|Auto-approve/);
   const savedHtml = await server.inject({ method: 'GET', url: '/admin?view=settings&saved=1', headers: { cookie: sessionCookie } });
@@ -185,6 +205,7 @@ test('AgyCliRunner and DynamicAgentRunner switch live between claude and agy and
   assert.ok(agyArgs.includes('--sandbox'));
   assert.ok(agyArgs.includes('accept-edits'));
   assert.ok(agyArgs.includes('--disable-slash-commands'));
+  assert.equal(agyArgs[agyArgs.indexOf('--print-timeout') + 1], '15m');
   assert.equal(agyArgs.includes('--effort'), false);
   assert.equal(agyRunner.toSpanishArgs('Done').includes('--effort'), false);
 

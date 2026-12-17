@@ -16,8 +16,8 @@ Environment=PUB_CACHE=/var/lib/cb-cache/pub-cache
 ExecStart=/usr/local/bin/node src/main.ts
 Restart=on-failure
 RestartSec=5
-# A build can take several minutes; a killed request is queued again on start.
-TimeoutStopSec=600
+# SIGTERM aborts active unpushed builds cleanly; pushed builds republish on restart.
+TimeoutStopSec=60
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

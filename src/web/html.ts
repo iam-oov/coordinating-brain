@@ -464,7 +464,7 @@ const LOG_ENTRY_START = /^(?:\d{4}-\d{2}-\d{2}T|…$)/;
 
 export const FORCED_LOG_LINE =
   'Forzada por el dueño: núcleo, dependencias y permisos de Android desbloqueados';
-const RUN_START = new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z ${FORCED_LOG_LINE.split(':')[0]}`);
+const RUN_START = new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z (?:${FORCED_LOG_LINE.split(':')[0]}|Reencolada por el dueño)`);
 
 export function splitRuns(log: string): string[] {
   const runs: string[][] = [[]];
@@ -491,9 +491,9 @@ export interface LogEntry {
   kind: 'err' | 'ok' | 'step' | '';
 }
 
-const LOG_ERR = /(fallaron|Terminado sin publicar|rechazada|no pasó|no compiló|ya no aplica|Error inesperado)/i;
+const LOG_ERR = /(fallaron|Terminado sin publicar|rechazada|no pasó|no compiló|ya no aplica|Error inesperado|Cancelada por el dueño|Ejecución detenida|Error repetido)/i;
 const LOG_OK = /(APK publicado|Pruebas aprobadas|^Push a )/;
-const LOG_STEP = /^(Intento \d+\/\d+|Forzada por el dueño)/;
+const LOG_STEP = /^(Intento \d+\/\d+|Forzada por el dueño|Reencolada por el dueño)/;
 
 export function parseLog(run: string): LogEntry[] {
   const entries: LogEntry[] = [];

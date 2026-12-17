@@ -34,8 +34,18 @@ async function setup() {
   upsertApp(db, other);
   const google = await fakeGoogle();
   let wakes = 0;
-  const server = buildServer({ config, db, google: google.auth, wakeWorker: () => wakes++ });
-  return { config, db, server, google, wakes: () => wakes };
+  const aborted: Array<{ id: number; reason?: string }> = [];
+  const server = buildServer({
+    config,
+    db,
+    google: google.auth,
+    wakeWorker: () => wakes++,
+    abortWorker: (id, reason) => {
+      aborted.push({ id, reason });
+      return true;
+    },
+  });
+  return { config, db, server, google, wakes: () => wakes, aborted };
 }
 
 type Setup = Awaited<ReturnType<typeof setup>>;
@@ -582,4 +592,87 @@ test('timeTag, fmtWhen, fmtShort, and capitalizeFirst format dates and text cons
     assert.match(String(timeTag(at, format)), new RegExp(`<time datetime="${iso}" data-fmt="${format}">`));
   }
   assert.equal(timeTag(null, 'day'), '');
+});
+
+test('admin and mobile API support cancelling queued/running builds and retrying failed ones', async () => {
+  const s = await setup();
+  const { cookie } = await webLogin(s, OWNER, '/admin');
+  const auth = await bearer(s, OWNER);
+
+  const runningId = insertIdea(s, { text: 'Build activo lento', status: 'running' });
+  const queuedId = insertIdea(s, { text: 'Build en cola', status: 'approved' });
+  const failedId = insertIdea(s, { text: 'Build interrumpido', status: 'failed', reason: 'Interrumpida por reinicio del servidor.' });
+  const builtId = insertIdea(s, { text: 'Build terminado', status: 'built', finishedAt: 1 });
+
+  // Running request shows Abort action; queued shows Cancel; failed shows both Retry and Force
+  const runningHtml = (await s.server.inject({ method: 'GET', url: `/admin?id=${runningId}`, headers: { cookie } })).body;
+  assert.match(runningHtml, new RegExp(`action="/admin/requests/${runningId}/cancel"`));
+  assert.match(runningHtml, new RegExp(`Abort #${runningId}`));
+
+  const queuedHtml = (await s.server.inject({ method: 'GET', url: `/admin?id=${queuedId}`, headers: { cookie } })).body;
+  assert.match(queuedHtml, new RegExp(`action="/admin/requests/${queuedId}/cancel"`));
+  assert.match(queuedHtml, new RegExp(`Cancel #${queuedId}`));
+
+  const failedHtml = (await s.server.inject({ method: 'GET', url: `/admin?box=failed&id=${failedId}`, headers: { cookie } })).body;
+  assert.match(failedHtml, new RegExp(`action="/admin/requests/${failedId}/retry"`));
+  assert.match(failedHtml, new RegExp(`action="/admin/requests/${failedId}/force"`));
+
+  // Unauthenticated cancel/retry is forbidden
+  assert.equal((await s.server.inject({ method: 'POST', url: `/admin/requests/${runningId}/cancel` })).statusCode, 403);
+  assert.equal((await s.server.inject({ method: 'POST', url: `/admin/requests/${failedId}/retry` })).statusCode, 403);
+
+  // Cancel running request via /admin -> discarded + log + abortWorker notified
+  const webCancel = await s.server.inject({
+    method: 'POST',
+    url: `/admin/requests/${runningId}/cancel`,
+    headers: { cookie },
+  });
+  assert.equal(webCancel.statusCode, 303);
+  assert.equal(webCancel.headers.location, `/admin?box=done&id=${runningId}`);
+  const cancelledRow = getRequest(s.db, runningId)!;
+  assert.equal(cancelledRow.status, 'discarded');
+  assert.equal(cancelledRow.reason, 'Cancelada por el dueño.');
+  assert.match(cancelledRow.log, /Cancelada por el dueño/);
+  assert.deepEqual(s.aborted, [{ id: runningId, reason: 'Cancelada por el dueño.' }]);
+
+  // Retry failed request via /admin -> approved WITHOUT setting forced=true
+  const wakesBefore = s.wakes();
+  const webRetry = await s.server.inject({
+    method: 'POST',
+    url: `/admin/requests/${failedId}/retry`,
+    headers: { cookie },
+  });
+  assert.equal(webRetry.statusCode, 303);
+  assert.equal(webRetry.headers.location, `/admin?box=building&id=${failedId}`);
+  const retriedRow = getRequest(s.db, failedId)!;
+  assert.equal(retriedRow.status, 'approved');
+  assert.equal(retriedRow.forced, false);
+  assert.match(retriedRow.log, /Reencolada por el dueño/);
+  assert.equal(s.wakes(), wakesBefore + 1);
+
+  // Mobile API lists cancellable flag and cancels queued request
+  const listRes = await s.server.inject({ method: 'GET', url: '/api/apps/demo/requests', headers: auth });
+  const listed = (listRes.json() as { requests: { id: number; cancellable: boolean }[] }).requests;
+  assert.equal(listed.find((r) => r.id === queuedId)?.cancellable, true);
+  assert.equal(listed.find((r) => r.id === builtId)?.cancellable, false);
+
+  const apiCancel = await s.server.inject({
+    method: 'POST',
+    url: `/api/apps/demo/requests/${queuedId}/cancel`,
+    headers: auth,
+    payload: { reason: 'Ya no hace falta' },
+  });
+  assert.equal(apiCancel.statusCode, 200);
+  const apiReq = (apiCancel.json() as { request: { status: string; reason: string; cancellable: boolean } }).request;
+  assert.equal(apiReq.status, 'discarded');
+  assert.equal(apiReq.reason, 'Ya no hace falta');
+  assert.equal(apiReq.cancellable, false);
+
+  // Built request cannot be cancelled via mobile API
+  const badCancel = await s.server.inject({
+    method: 'POST',
+    url: `/api/apps/demo/requests/${builtId}/cancel`,
+    headers: auth,
+  });
+  assert.equal(badCancel.statusCode, 400);
 });

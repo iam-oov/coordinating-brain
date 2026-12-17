@@ -15,6 +15,9 @@ function fakeSystemctl(root: string): { bin: string; calls: string } {
     bin,
     `#!/usr/bin/env bash
 echo "$*" >> ${JSON.stringify(calls)}
+if [[ "$1" == "stop" ]]; then
+  exit 0
+fi
 id="\${3#cb-test@}"; id="\${id%.service}"
 [[ "$1 $2" == "start --wait" && "$id" =~ ^[0-9]+$ ]] || exit 9
 cd ${JSON.stringify(root)}/"$id" && bash .cmd > .out 2>&1 || { echo "Job for $3 failed." >&2; exit 3; }
@@ -87,4 +90,19 @@ test('packages that pub extracted as owner-only become readable by the sandbox g
   assert.equal(fs.statSync(path.dirname(pkg)).mode & 0o050, 0o050);
   assert.equal(fs.statSync(path.join(pkg, 'google_sign_in.dart')).mode & 0o040, 0o040);
   assert.equal(fs.statSync(path.join(pkg, 'google_sign_in.dart')).mode & 0o010, 0);
+});
+
+test('aborting SystemdSandbox stops the systemd unit and cleans up the sandbox directory', async () => {
+  const root = tempDir('brain-sandbox-');
+  const { bin, calls } = fakeSystemctl(root);
+  const box = new SystemdSandbox(root, bin);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 150);
+
+  const r = await box.run(workCopy(), 'sleep 30', 60_000, controller.signal);
+  assert.equal(r.aborted, true);
+  const log = fs.readFileSync(calls, 'utf8');
+  assert.match(log, /^start --wait cb-test@\d+\.service$/m);
+  assert.match(log, /^stop cb-test@\d+\.service$/m);
+  assert.deepEqual(fs.readdirSync(root), []);
 });

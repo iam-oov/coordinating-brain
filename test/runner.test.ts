@@ -4,7 +4,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import type { App, Request } from '../src/store.ts';
-import { createRequest, getRequest } from '../src/store.ts';
+import { INTERRUPTED_REASON, createRequest, discardRequestById, getRequest } from '../src/store.ts';
+import { AbortedError, runShell } from '../src/worker/exec.ts';
 import { ClaudeCliRunner, brainSecretPaths, systemPrompt, userPrompt } from '../src/worker/runner.ts';
 import { DirectSandbox } from '../src/worker/sandbox.ts';
 import { startWorker } from '../src/worker/worker.ts';
@@ -185,4 +186,79 @@ test('worker: wake() processes an approved request right away; stop() ends the l
   }
   await worker.stop();
   assert.equal(getRequest(db, r.request.id)?.status, 'built');
+});
+
+test('exec runShell kills the full process tree on AbortSignal', async () => {
+  const dir = tempDir('brain-exec-abort-');
+  const pidFile = path.join(dir, 'child.pid');
+  const controller = new AbortController();
+  const pending = runShell(`sleep 30 & echo $! > ${JSON.stringify(pidFile)}; wait`, {
+    cwd: dir,
+    timeoutMs: 30_000,
+    signal: controller.signal,
+  });
+
+  // Wait until the background grandchild PID is written
+  for (let i = 0; i < 60 && !fs.existsSync(pidFile); i++) {
+    await new Promise((res) => setTimeout(res, 25));
+  }
+  const childPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+
+  controller.abort();
+  const res = await pending;
+  assert.equal(res.aborted, true);
+
+  // Give the OS a moment to reap the killed process group, then verify grandchild is gone
+  await new Promise((r) => setTimeout(r, 100));
+  assert.throws(() => process.kill(childPid, 0));
+});
+
+test('worker.abort() stops active request immediately and worker.stop({ abortActive: true }) exits fast', async () => {
+  const { config, db } = testSetup();
+  const { app: remoteApp } = makeRemoteApp();
+  registerApp(db, remoteApp);
+
+  const started = new Set<number>();
+  const runner = {
+    implement: async ({ request: req, signal }: { request: Request; signal?: AbortSignal }) => {
+      started.add(req.id);
+      await new Promise<void>((_, reject) => {
+        if (signal?.aborted) reject(new AbortedError());
+        signal?.addEventListener('abort', () => reject(new AbortedError()), { once: true });
+      });
+      return { summary: 'never' };
+    },
+    toSpanish: async (text: string) => text,
+  };
+
+  const worker = startWorker({ db, config, runner, sandbox: new DirectSandbox() }, 60_000);
+
+  // First request: abort via worker.abort()
+  const r1 = createRequest(db, { appSlug: remoteApp.slug, text: 'Primera solicitud larga para abortar' });
+  assert.ok(r1.ok);
+  worker.wake();
+  for (let i = 0; i < 100 && !started.has(r1.request.id); i++) {
+    await new Promise((res) => setTimeout(res, 25));
+  }
+  assert.equal(worker.activeRequestId(), r1.request.id);
+  assert.equal(worker.abort(r1.request.id + 999), false);
+  discardRequestById(db, r1.request.id, 'Cancelada por el dueño.');
+  assert.equal(worker.abort(r1.request.id, 'Cancelada por el dueño.'), true);
+  for (let i = 0; i < 100 && worker.activeRequestId() !== null; i++) {
+    await new Promise((res) => setTimeout(res, 25));
+  }
+  assert.equal(getRequest(db, r1.request.id)?.status, 'discarded');
+
+  // Second request: abort via shutdown stop({ abortActive: true })
+  const r2 = createRequest(db, { appSlug: remoteApp.slug, text: 'Segunda solicitud larga para shutdown' });
+  assert.ok(r2.ok);
+  worker.wake();
+  for (let i = 0; i < 100 && !started.has(r2.request.id); i++) {
+    await new Promise((res) => setTimeout(res, 25));
+  }
+  await worker.stop({ abortActive: true });
+  const done2 = getRequest(db, r2.request.id)!;
+  assert.equal(done2.status, 'failed');
+  assert.equal(done2.reason, INTERRUPTED_REASON);
 });

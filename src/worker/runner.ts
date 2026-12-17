@@ -2,7 +2,7 @@ import path from 'node:path';
 
 import type { ClaudeConfig, Config } from '../config.ts';
 import type { App, Request } from '../store.ts';
-import { run, tail } from './exec.ts';
+import { AbortedError, run, tail, throwIfAborted } from './exec.ts';
 
 export interface ImplementInput {
   cwd: string;
@@ -10,6 +10,7 @@ export interface ImplementInput {
   request: Request;
   attempt: number;
   feedback?: string;
+  signal?: AbortSignal;
 }
 
 export interface ImplementOutput {
@@ -20,7 +21,7 @@ export interface ImplementOutput {
 
 export interface AgentRunner {
   implement(input: ImplementInput): Promise<ImplementOutput>;
-  toSpanish(text: string, cwd: string): Promise<string>;
+  toSpanish(text: string, cwd: string, signal?: AbortSignal): Promise<string>;
 }
 
 export const AI_TOOLS = 'Read,Edit,Write,Glob,Grep';
@@ -146,7 +147,7 @@ export class ClaudeCliRunner implements AgentRunner {
   }
 
   async implement(input: ImplementInput): Promise<ImplementOutput> {
-    const { text, costUsd } = await this.claude(input.cwd, this.args(input));
+    const { text, costUsd } = await this.claude(input.cwd, this.args(input), input.signal);
     const refusal = text.split('\n').find((l) => l.trim().startsWith(REFUSAL));
     return {
       refused: refusal ? refusal.trim().slice(REFUSAL.length).trim() || 'Sin motivo.' : undefined,
@@ -155,31 +156,37 @@ export class ClaudeCliRunner implements AgentRunner {
     };
   }
 
-  async toSpanish(text: string, cwd: string): Promise<string> {
-    const out = await this.claude(cwd, [
-      '-p',
-      `<resumen>\n${text}\n</resumen>`,
-      '--tools',
-      '',
-      '--disallowedTools',
-      `${AI_TOOLS},${AI_DENIED_TOOLS}`,
-      '--effort',
-      'low',
-      '--append-system-prompt',
-      SPANISH_REWRITE_PROMPT,
-      ...this.sharedArgs(),
-    ]);
+  async toSpanish(text: string, cwd: string, signal?: AbortSignal): Promise<string> {
+    const out = await this.claude(
+      cwd,
+      [
+        '-p',
+        `<resumen>\n${text}\n</resumen>`,
+        '--tools',
+        '',
+        '--disallowedTools',
+        `${AI_TOOLS},${AI_DENIED_TOOLS}`,
+        '--effort',
+        'low',
+        '--append-system-prompt',
+        SPANISH_REWRITE_PROMPT,
+        ...this.sharedArgs(),
+      ],
+      signal,
+    );
     return out.text.slice(0, 1000);
   }
 
-  private async claude(cwd: string, args: string[]): Promise<{ text: string; costUsd?: number }> {
+  private async claude(cwd: string, args: string[], signal?: AbortSignal): Promise<{ text: string; costUsd?: number }> {
+    throwIfAborted(signal);
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       LANG: process.env.LANG ?? 'C.UTF-8',
       ...(this.apiKey ? { ANTHROPIC_API_KEY: this.apiKey } : {}),
     };
-    const r = await run(this.config.bin, args, { cwd, env, timeoutMs: 25 * 60 * 1000 });
+    const r = await run(this.config.bin, args, { cwd, env, timeoutMs: 25 * 60 * 1000, signal });
+    if (r.aborted || signal?.aborted) throw new AbortedError();
     if (r.timedOut) throw new Error('Claude Code tardó demasiado (más de 25 min).');
     let parsed: { result?: string; is_error?: boolean; total_cost_usd?: number; subtype?: string } = {};
     try {

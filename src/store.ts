@@ -1,5 +1,9 @@
 import type { AgentKind, AgyConfig, Config } from './config.ts';
 import {
+  MAX_AGY_TIMEOUT_MINUTES,
+  MAX_MAX_ATTEMPTS,
+  MIN_AGY_TIMEOUT_MINUTES,
+  MIN_MAX_ATTEMPTS,
   allowedAgyModels,
   allowedClaudeModels,
   allowedGeminiLiveModels,
@@ -281,9 +285,14 @@ export function retryRequestById(db: Db, id: number): boolean {
   return res.changes === 1;
 }
 
+export const INTERRUPTED_REASON = 'Interrumpida por reinicio del servidor.';
+
 export function discardRequestById(db: Db, id: number, reason: string, now = Date.now()): boolean {
   const res = db
-    .prepare(`UPDATE requests SET status = 'discarded', reason = ?, finished_at = ? WHERE id = ? AND status IN ('approved', 'failed')`)
+    .prepare(
+      `UPDATE requests SET status = 'discarded', reason = ?, finished_at = ?
+       WHERE id = ? AND status IN ('approved', 'running', 'failed')`,
+    )
     .run(reason, now, id);
   return res.changes === 1;
 }
@@ -303,8 +312,26 @@ export function claimNextApproved(db: Db, now = Date.now()): Request | null {
   });
 }
 
-export function requeueStuck(db: Db): number {
-  return Number(db.prepare(`UPDATE requests SET status = 'approved', started_at = NULL WHERE status = 'running'`).run().changes);
+export function recoverStuckRequests(db: Db, now = Date.now()): { requeued: number; failed: number } {
+  return tx(db, () => {
+    const requeued = Number(
+      db
+        .prepare(`UPDATE requests SET status = 'approved', started_at = NULL WHERE status = 'running' AND pushed_sha IS NOT NULL`)
+        .run().changes,
+    );
+    const interrupted = db
+      .prepare(`SELECT id FROM requests WHERE status = 'running' AND pushed_sha IS NULL`)
+      .all() as { id: number }[];
+    for (const row of interrupted) {
+      db.prepare(`UPDATE requests SET status = 'failed', reason = ?, finished_at = ? WHERE id = ? AND status = 'running'`).run(
+        INTERRUPTED_REASON,
+        now,
+        row.id,
+      );
+      appendLog(db, row.id, `Terminado sin publicar: ${INTERRUPTED_REASON}`);
+    }
+    return { requeued, failed: interrupted.length };
+  });
 }
 
 const MAX_LOG = 20_000;
@@ -323,8 +350,11 @@ export function finishRequest(
   status: 'built' | 'failed' | 'discarded',
   reason: string | null,
   now = Date.now(),
-): void {
-  db.prepare('UPDATE requests SET status = ?, reason = ?, finished_at = ? WHERE id = ?').run(status, reason, now, id);
+): boolean {
+  const res = db
+    .prepare(`UPDATE requests SET status = ?, reason = ?, finished_at = ? WHERE id = ? AND status IN ('running', 'approved')`)
+    .run(status, reason, now, id);
+  return res.changes === 1;
 }
 
 type BuildRow = {
@@ -412,6 +442,8 @@ export interface BrainSettings {
   claudeMaxBudgetUsd: number;
   agyModel: string;
   agyEffort: AgyConfig['effort'];
+  agyTimeoutMinutes: number;
+  maxAttempts: number;
   monthlyBudgetUsd: number;
   ringOnBuilt: boolean;
   ringOnFail: boolean;
@@ -430,6 +462,7 @@ export interface EffectiveAppSettings {
   claudeMaxBudgetUsd: number;
   agyModel: string;
   agyEffort: AgyConfig['effort'];
+  agyTimeoutMinutes: number;
 }
 
 export interface UsageRunInput {
@@ -481,12 +514,21 @@ function allowedOrDefault(value: string | null, allowed: readonly string[], fall
   return clean && allowed.includes(clean) ? clean : fallback;
 }
 
+function clampedIntOrDefault(value: string | null, fallback: number, min: number, max: number): number {
+  if (value === null) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
 export function getBrainSettings(db: Db, config: Config): BrainSettings {
   const agentRaw = readRawSetting(db, 'agent');
   const claudeModel = allowedOrDefault(readRawSetting(db, 'claude_model'), allowedClaudeModels(config), config.claude.model);
   const claudeBudgetRaw = readRawSetting(db, 'claude_max_budget_usd');
   const agyModel = allowedOrDefault(readRawSetting(db, 'agy_model'), allowedAgyModels(config), config.agy.model);
   const agyEffortRaw = readRawSetting(db, 'agy_effort');
+  const agyTimeoutRaw = readRawSetting(db, 'agy_timeout_minutes');
+  const maxAttemptsRaw = readRawSetting(db, 'max_attempts');
   const monthlyBudgetRaw = readRawSetting(db, 'monthly_budget_usd');
   const ringOnBuiltRaw = readRawSetting(db, 'ring_on_built');
   const ringOnFailRaw = readRawSetting(db, 'ring_on_fail');
@@ -507,6 +549,13 @@ export function getBrainSettings(db: Db, config: Config): BrainSettings {
     agyEffortRaw === 'max'
       ? agyEffortRaw
       : config.agy.effort;
+  const agyTimeoutMinutes = clampedIntOrDefault(
+    agyTimeoutRaw,
+    config.agy.timeoutMinutes,
+    MIN_AGY_TIMEOUT_MINUTES,
+    MAX_AGY_TIMEOUT_MINUTES,
+  );
+  const maxAttempts = clampedIntOrDefault(maxAttemptsRaw, config.maxAttempts, MIN_MAX_ATTEMPTS, MAX_MAX_ATTEMPTS);
   const claudeMaxBudgetUsd =
     claudeBudgetRaw !== null && Number(claudeBudgetRaw) > 0 ? Number(claudeBudgetRaw) : config.claude.maxBudgetUsd;
   const monthlyBudgetUsd =
@@ -520,6 +569,8 @@ export function getBrainSettings(db: Db, config: Config): BrainSettings {
     claudeMaxBudgetUsd,
     agyModel,
     agyEffort,
+    agyTimeoutMinutes,
+    maxAttempts,
     monthlyBudgetUsd,
     ringOnBuilt,
     ringOnFail,
@@ -539,6 +590,14 @@ export function saveBrainSettings(db: Db, patch: Partial<BrainSettings>, now = D
     }
     if (patch.agyModel !== undefined && patch.agyModel.trim()) writeRawSetting(db, 'agy_model', patch.agyModel.trim(), now);
     if (patch.agyEffort !== undefined) writeRawSetting(db, 'agy_effort', patch.agyEffort, now);
+    if (patch.agyTimeoutMinutes !== undefined && Number.isFinite(patch.agyTimeoutMinutes)) {
+      const clamped = Math.min(MAX_AGY_TIMEOUT_MINUTES, Math.max(MIN_AGY_TIMEOUT_MINUTES, Math.round(patch.agyTimeoutMinutes)));
+      writeRawSetting(db, 'agy_timeout_minutes', String(clamped), now);
+    }
+    if (patch.maxAttempts !== undefined && Number.isFinite(patch.maxAttempts)) {
+      const clamped = Math.min(MAX_MAX_ATTEMPTS, Math.max(MIN_MAX_ATTEMPTS, Math.round(patch.maxAttempts)));
+      writeRawSetting(db, 'max_attempts', String(clamped), now);
+    }
     if (patch.monthlyBudgetUsd !== undefined && Number.isFinite(patch.monthlyBudgetUsd) && patch.monthlyBudgetUsd >= 0) {
       writeRawSetting(db, 'monthly_budget_usd', String(patch.monthlyBudgetUsd), now);
     }
@@ -587,6 +646,7 @@ export function resolveAppSettings(db: Db, config: Config, slug: string): Effect
     claudeMaxBudgetUsd: global.claudeMaxBudgetUsd,
     agyModel: agent === 'agy' && validAgyModel ? validAgyModel : global.agyModel,
     agyEffort: global.agyEffort,
+    agyTimeoutMinutes: global.agyTimeoutMinutes,
   };
 }
 

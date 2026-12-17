@@ -27,6 +27,7 @@ export class DynamicAgentRunner implements AgentRunner {
         bin: this.config.agy.bin,
         model: effective.agyModel,
         effort: effective.agyEffort,
+        timeoutMinutes: effective.agyTimeoutMinutes,
       });
       const out = await runner.implement(input);
       recordUsageRun(this.db, {
@@ -64,15 +65,16 @@ export class DynamicAgentRunner implements AgentRunner {
     return out;
   }
 
-  async toSpanish(text: string, cwd: string): Promise<string> {
+  async toSpanish(text: string, cwd: string, signal?: AbortSignal): Promise<string> {
     const settings = getBrainSettings(this.db, this.config);
     if (settings.agent === 'agy') {
       const runner = new AgyCliRunner({
         bin: this.config.agy.bin,
         model: settings.agyModel,
         effort: 'low',
+        timeoutMinutes: settings.agyTimeoutMinutes,
       });
-      return runner.toSpanish(text, cwd);
+      return runner.toSpanish(text, cwd, signal);
     }
     const runner = new ClaudeCliRunner(
       {
@@ -84,6 +86,6 @@ export class DynamicAgentRunner implements AgentRunner {
       this.apiKey,
       this.secretPaths,
     );
-    return runner.toSpanish(text, cwd);
+    return runner.toSpanish(text, cwd, signal);
   }
 }

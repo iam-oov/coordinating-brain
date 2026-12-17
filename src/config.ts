@@ -7,6 +7,13 @@ export const AGY_MODELS = ['gemini-4-neon-high', 'gemini-4-carbon-high'] as cons
 export const GEMINI_LIVE_MODELS = ['gemini-3.8-live'] as const;
 export const GEMINI_VOICES = ['Charon', 'Kore', 'Puck', 'Fenrir', 'Aoede'] as const;
 
+export const DEFAULT_MAX_ATTEMPTS = 2;
+export const MIN_MAX_ATTEMPTS = 1;
+export const MAX_MAX_ATTEMPTS = 5;
+export const DEFAULT_AGY_TIMEOUT_MINUTES = 15;
+export const MIN_AGY_TIMEOUT_MINUTES = 1;
+export const MAX_AGY_TIMEOUT_MINUTES = 60;
+
 export interface ClaudeConfig {
   bin: string;
   model: string;
@@ -18,6 +25,7 @@ export interface AgyConfig {
   bin: string;
   model: string;
   effort: 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  timeoutMinutes: number;
 }
 
 export interface VoiceConfig {
@@ -49,6 +57,7 @@ export interface Config {
   sessionDays: number;
   workerEnabled: boolean;
   workerPollMs: number;
+  maxAttempts: number;
   defaultAgent: AgentKind;
   monthlyBudgetUsd: number;
   claude: ClaudeConfig;
@@ -106,6 +115,12 @@ function agyEffort(value: string | undefined): AgyConfig['effort'] {
   return 'high';
 }
 
+function clampInt(value: string | undefined, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const dataDir = path.resolve(env.DATA_DIR ?? './data');
   return {
@@ -124,6 +139,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionDays: 30,
     workerEnabled: env.WORKER_ENABLED !== '0',
     workerPollMs: Number(env.WORKER_POLL_SECONDS ?? 15) * 1000,
+    maxAttempts: clampInt(env.MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS, MIN_MAX_ATTEMPTS, MAX_MAX_ATTEMPTS),
     defaultAgent: agentKind(env.AGENT_KIND),
     monthlyBudgetUsd: Number(env.MONTHLY_BUDGET_USD ?? 50),
     claude: {
@@ -136,6 +152,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       bin: env.AGY_BIN ?? 'agy',
       model: env.AGY_MODEL ?? 'gemini-4-neon-high',
       effort: agyEffort(env.AGY_EFFORT),
+      timeoutMinutes: clampInt(
+        env.AGY_TIMEOUT_MINUTES,
+        DEFAULT_AGY_TIMEOUT_MINUTES,
+        MIN_AGY_TIMEOUT_MINUTES,
+        MAX_AGY_TIMEOUT_MINUTES,
+      ),
     },
     voice: {
       geminiApiKey: env.GEMINI_API_KEY ?? '',

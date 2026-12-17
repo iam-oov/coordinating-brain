@@ -3,5 +3,5 @@ polkit.addRule(function (action, subject) {
   if (subject.user !== "coordinating-brain") return;
   var unit = action.lookup("unit");
   var verb = action.lookup("verb");
-  if (verb === "start" && unit && /^cb-test@[0-9]+\.service$/.test(unit)) return polkit.Result.YES;
+  if ((verb === "start" || verb === "stop") && unit && /^cb-test@[0-9]+\.service$/.test(unit)) return polkit.Result.YES;
 });

@@ -4,24 +4,18 @@ import path from 'node:path';
 import type { ExecResult } from './exec.ts';
 import { run, runShell } from './exec.ts';
 
-/** Runs a trusted command line against code the AI wrote. */
 export interface TestSandbox {
-  run(cwd: string, command: string, timeoutMs: number): Promise<ExecResult>;
+  run(cwd: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<ExecResult>;
 }
 
-/** No isolation: for tests and local development only (SANDBOX=none). */
 export class DirectSandbox implements TestSandbox {
-  run(cwd: string, command: string, timeoutMs: number): Promise<ExecResult> {
-    return runShell(command, { cwd, timeoutMs });
+  run(cwd: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<ExecResult> {
+    return runShell(command, { cwd, timeoutMs, signal });
   }
 }
 
 const SKIPPED = new Set(['.git', 'build', '.dart_tool/hooks_runner', '.dart_tool/flutter_build']);
 
-/**
- * Copies the working copy to <root>/<id> and runs the command there through the
- * cb-test@<id> systemd unit: another user, no network, no /home, read-only system.
- */
 export class SystemdSandbox implements TestSandbox {
   readonly root: string;
   readonly systemctl: string;
@@ -34,13 +28,14 @@ export class SystemdSandbox implements TestSandbox {
     this.sharedCaches = sharedCaches;
   }
 
-  private async openSharedCaches(): Promise<void> {
+  private async openSharedCaches(signal?: AbortSignal): Promise<void> {
     for (const dir of this.sharedCaches) {
+      if (signal?.aborted) return;
       if (!fs.existsSync(dir)) continue;
       await run(
         'find',
         [dir, '(', '(', '-type', 'd', '!', '-perm', '-g=rx', ')', '-o', '(', '-type', 'f', '!', '-perm', '-g=r', ')', ')', '-exec', 'chmod', 'g+rX', '{}', '+'],
-        { cwd: dir, timeoutMs: 120_000 },
+        { cwd: dir, timeoutMs: 120_000, signal },
       );
     }
   }
@@ -50,26 +45,37 @@ export class SystemdSandbox implements TestSandbox {
     return String(this.last);
   }
 
-  async run(cwd: string, command: string, timeoutMs: number): Promise<ExecResult> {
+  async run(cwd: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<ExecResult> {
+    if (signal?.aborted) return { code: 130, output: '', timedOut: false, aborted: true };
     const id = this.nextId();
+    const unit = `cb-test@${id}.service`;
     const box = path.join(this.root, id);
     try {
       fs.mkdirSync(box);
       fs.cpSync(cwd, box, { recursive: true, filter: (src) => src === cwd || !SKIPPED.has(path.relative(cwd, src)) });
+      if (signal?.aborted) return { code: 130, output: '', timedOut: false, aborted: true };
       fs.writeFileSync(path.join(box, '.cmd'), `${command}\n`);
-      await run('chmod', ['-R', 'g+rwX', box], { cwd: box });
-      await this.openSharedCaches();
-      const r = await run(this.systemctl, ['start', '--wait', `cb-test@${id}.service`], { cwd: box, timeoutMs });
+      await run('chmod', ['-R', 'g+rwX', box], { cwd: box, signal });
+      await this.openSharedCaches(signal);
+      if (signal?.aborted) return { code: 130, output: '', timedOut: false, aborted: true };
+      const r = await run(this.systemctl, ['start', '--wait', unit], { cwd: box, timeoutMs, signal });
+      if (r.aborted || r.timedOut) {
+        await run(this.systemctl, ['stop', unit], { cwd: this.root, timeoutMs: 30_000 });
+      }
       const outFile = path.join(box, '.out');
       const output = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '';
-      return { code: r.code, output: r.code === 0 ? output : `${output}\n${r.output}`.trim(), timedOut: r.timedOut };
+      return {
+        code: r.code,
+        output: r.code === 0 ? output : `${output}\n${r.output}`.trim(),
+        timedOut: r.timedOut,
+        aborted: r.aborted,
+      };
     } finally {
       removeBestEffort(box);
     }
   }
 }
 
-/** Files the sandbox user leaves behind may not be removable here; systemd-tmpfiles ages them out. */
 function removeBestEffort(dir: string): void {
   try {
     fs.rmSync(dir, { recursive: true, force: true });

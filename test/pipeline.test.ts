@@ -6,14 +6,20 @@ import { test } from 'node:test';
 import type { Db } from '../src/db.ts';
 import type { App, Request } from '../src/store.ts';
 import {
+  INTERRUPTED_REASON,
   claimNextApproved,
   createRequest,
   createRevertRequest,
+  discardRequestById,
   forceRequest,
   getRequest,
   latestBuild,
+  recordPushedSha,
+  recoverStuckRequests,
+  saveBrainSettings,
 } from '../src/store.ts';
-import { looksEnglish, processRequest, withoutInfoLines } from '../src/worker/pipeline.ts';
+import { AbortedError } from '../src/worker/exec.ts';
+import { failureSignature, looksEnglish, processRequest, withoutInfoLines } from '../src/worker/pipeline.ts';
 import type { AgentRunner, ImplementInput, ImplementOutput } from '../src/worker/runner.ts';
 import { DirectSandbox } from '../src/worker/sandbox.ts';
 import type { TestSandbox } from '../src/worker/sandbox.ts';
@@ -112,7 +118,7 @@ test('gate violations are undone and retried; if they persist, nothing is pushed
   ]);
   const r = await run(s, runner);
   assert.equal(r.status, 'failed');
-  assert.equal(runner.calls.length, 3);
+  assert.equal(runner.calls.length, 2);
   assert.match(runner.calls[1].feedback ?? '', /archivo protegido/);
   assert.ok(!remoteState(s.remote).files.includes('android/app/build.gradle.kts'));
 });
@@ -350,4 +356,196 @@ test('forced: edits to pubspec.lock are dropped before the gate and protected co
   assert.match(main.pubspec, /version: 1\.0\.0\+2/);
   assert.equal(main.read('pubspec.lock'), 'packages: {}\n');
   assert.deepEqual(remoteBranches(s.remote), ['main']);
+});
+
+test('recoverStuckRequests re-queues pushed requests and fails unpushed in-flight requests', () => {
+  const s = setup('Solicitud interrumpida sin push');
+  const pushed = queueAndClaim(s.db, s.app.slug, 'Solicitud ya subida a main');
+  recordPushedSha(s.db, pushed.id, 'abcdef1234567890');
+  const queued = createRequest(s.db, { appSlug: s.app.slug, text: 'Solicitud esperando en cola' });
+  assert.ok(queued.ok);
+
+  const recovered = recoverStuckRequests(s.db, 123456);
+  assert.deepEqual(recovered, { requeued: 1, failed: 1 });
+
+  const unpushedRow = getRequest(s.db, s.req.id)!;
+  assert.equal(unpushedRow.status, 'failed');
+  assert.equal(unpushedRow.reason, INTERRUPTED_REASON);
+  assert.equal(unpushedRow.finishedAt, 123456);
+  assert.match(unpushedRow.log, /Interrumpida por reinicio del servidor/);
+
+  const pushedRow = getRequest(s.db, pushed.id)!;
+  assert.equal(pushedRow.status, 'approved');
+  assert.equal(pushedRow.startedAt, null);
+  assert.equal(pushedRow.pushedSha, 'abcdef1234567890');
+
+  const queuedRow = getRequest(s.db, queued.request.id)!;
+  assert.equal(queuedRow.status, 'approved');
+});
+
+test('failureSignature normalizes paths, line numbers, ANSI codes, and durations', () => {
+  const a = failureSignature(
+    'Pruebas',
+    '\x1b[31m  error • The function \'foo\' isn\'t defined • /var/lib/cb-sandbox/111/lib/a.dart:12:5 • undefined_function\x1b[0m\n   info • unused • lib/a.dart:1:1 • unused_import',
+  );
+  const b = failureSignature(
+    'Pruebas',
+    "  error • The function 'foo' isn't defined • /var/lib/cb-sandbox/999/lib/a.dart:48:9 • undefined_function",
+  );
+  const c = failureSignature(
+    'Pruebas',
+    "  error • The function 'bar' isn't defined • /var/lib/cb-sandbox/999/lib/a.dart:48:9 • undefined_function",
+  );
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+});
+
+test('repeated verification error short-circuits before attempt 3, while distinct errors use all attempts', async () => {
+  // With maxAttempts=3, repeating the same error on attempts 1 and 2 must stop without running attempt 3
+  const s1 = setup('Cambiar texto del encabezado');
+  saveBrainSettings(s1.db, { maxAttempts: 3 });
+  let sandboxCalls1 = 0;
+  const repeatedSandbox: TestSandbox = {
+    async run() {
+      sandboxCalls1++;
+      return {
+        code: 1,
+        output: `  error • The function 'missingFn' isn't defined • /var/lib/cb-sandbox/${sandboxCalls1}/lib/a.dart:${sandboxCalls1 * 10}:5 • undefined_function`,
+        timedOut: false,
+        aborted: false,
+      };
+    },
+  };
+  const runner1 = new FakeRunner([writes({ 'lib/a.dart': 'const x = 1;\n' })]);
+  const r1 = await run(s1, runner1, s1.req, repeatedSandbox);
+  assert.equal(r1.status, 'failed');
+  assert.equal(runner1.calls.length, 2);
+  assert.match(r1.reason ?? '', /mismo error/);
+  assert.match(r1.log, /Error repetido en intentos consecutivos/);
+
+  // With distinct errors on attempts 1 and 2, attempt 3 still runs and succeeds
+  const s2 = setup('Cambiar texto del encabezado');
+  saveBrainSettings(s2.db, { maxAttempts: 3 });
+  let sandboxCalls2 = 0;
+  const distinctSandbox: TestSandbox = {
+    async run() {
+      sandboxCalls2++;
+      if (sandboxCalls2 === 1) {
+        return { code: 1, output: "  error • The function 'foo' isn't defined • lib/a.dart:10:5 • undefined_function", timedOut: false, aborted: false };
+      }
+      if (sandboxCalls2 === 2) {
+        return { code: 1, output: "  error • Missing required argument 'bar' • lib/a.dart:12:5 • missing_required_argument", timedOut: false, aborted: false };
+      }
+      return { code: 0, output: 'All tests passed!', timedOut: false, aborted: false };
+    },
+  };
+  const runner2 = new FakeRunner([
+    writes({ 'lib/a.dart': 'const x = 1;\n' }, 'Listo.'),
+    writes({ 'lib/a.dart': 'const x = 2;\n' }, 'Listo.'),
+    writes({ 'lib/a.dart': 'const x = 3;\n' }, 'Listo.'),
+  ]);
+  const r2 = await run(s2, runner2, s2.req, distinctSandbox);
+  assert.equal(r2.status, 'built', r2.log);
+  assert.equal(runner2.calls.length, 3);
+});
+
+test('aborting an active request stops retries, preserves discarded status, skips push and FCM', async () => {
+  const s = setup('Agregar modo compacto');
+  const events: string[] = [];
+  const fakePush = {
+    enabled: true,
+    clientConfig: () => null,
+    async notifyRequestEvent(input: { event: string }) {
+      events.push(input.event);
+      return { sent: 1 };
+    },
+  };
+  const controller = new AbortController();
+  let calls = 0;
+  const runner: AgentRunner = {
+    async implement(input) {
+      calls++;
+      assert.ok(input.signal);
+      // Simulate owner cancelling while agent is running
+      discardRequestById(s.db, s.req.id, 'Cancelada por el dueño.');
+      controller.abort({ kind: 'cancel', reason: 'Cancelada por el dueño.' });
+      throw new AbortedError();
+    },
+    async toSpanish(text) {
+      return text;
+    },
+  };
+
+  await processRequest({ db: s.db, config: s.config, runner, sandbox: new DirectSandbox(), push: fakePush }, s.req, {
+    signal: controller.signal,
+  });
+
+  const done = getRequest(s.db, s.req.id)!;
+  assert.equal(calls, 1);
+  assert.equal(done.status, 'discarded');
+  assert.equal(done.reason, 'Cancelada por el dueño.');
+  assert.match(done.log, /Ejecución detenida tras cancelación/);
+  assert.equal(events.length, 0);
+  assert.equal(latestBuild(s.db, s.app.slug), null);
+});
+
+test('shutdown abort marks unpushed request failed without ringing FCM', async () => {
+  const s = setup('Cambiar colores de tarjetas');
+  const events: string[] = [];
+  const fakePush = {
+    enabled: true,
+    clientConfig: () => null,
+    async notifyRequestEvent(input: { event: string }) {
+      events.push(input.event);
+      return { sent: 1 };
+    },
+  };
+  const controller = new AbortController();
+  const runner: AgentRunner = {
+    async implement() {
+      controller.abort({ kind: 'shutdown', reason: INTERRUPTED_REASON });
+      throw new AbortedError();
+    },
+    async toSpanish(text) {
+      return text;
+    },
+  };
+
+  await processRequest({ db: s.db, config: s.config, runner, sandbox: new DirectSandbox(), push: fakePush }, s.req, {
+    signal: controller.signal,
+  });
+
+  const done = getRequest(s.db, s.req.id)!;
+  assert.equal(done.status, 'failed');
+  assert.equal(done.reason, INTERRUPTED_REASON);
+  assert.equal(events.length, 0);
+});
+
+test('cancelling right before git push prevents pushing to origin/main', async () => {
+  const s = setup('Agregar texto de ayuda');
+  const beforeLogLen = remoteState(s.remote).log.length;
+  const sandbox: TestSandbox = {
+    async run(cwd, cmd, timeoutMs, signal) {
+      const r = await new DirectSandbox().run(cwd, cmd, timeoutMs, signal);
+      // Cancel in DB right as tests finish, before commitPushPublish pushes
+      discardRequestById(s.db, s.req.id, 'Cancelada justo antes del push.');
+      return r;
+    },
+  };
+
+  await processRequest(
+    {
+      db: s.db,
+      config: s.config,
+      runner: new FakeRunner([writes({ 'lib/help.dart': 'const help = "ok";\n' }, 'Agregué ayuda.')]),
+      sandbox,
+    },
+    s.req,
+  );
+
+  const done = getRequest(s.db, s.req.id)!;
+  assert.equal(done.status, 'discarded');
+  assert.equal(done.pushedSha, null);
+  assert.equal(remoteState(s.remote).log.length, beforeLogLen);
+  assert.equal(latestBuild(s.db, s.app.slug), null);
 });

@@ -1,18 +1,18 @@
-import { claimNextApproved } from '../store.ts';
-import type { PipelineDeps } from './pipeline.ts';
+import { INTERRUPTED_REASON, claimNextApproved } from '../store.ts';
+import type { AbortCause, PipelineDeps } from './pipeline.ts';
 import { processRequest } from './pipeline.ts';
 
 export interface WorkerHandle {
-  /** Check the queue now instead of waiting for the next poll. */
   wake(): void;
-  /** Finish the current request and stop. */
-  stop(): Promise<void>;
+  abort(requestId: number, reason?: string): boolean;
+  activeRequestId(): number | null;
+  stop(opts?: { abortActive?: boolean }): Promise<void>;
 }
 
-/** Processes approved requests one at a time. */
 export function startWorker(deps: PipelineDeps, pollMs: number, onError: (e: unknown) => void = console.error): WorkerHandle {
   let stopped = false;
   let wakeUp: (() => void) | null = null;
+  let active: { id: number; controller: AbortController } | null = null;
 
   const sleep = () =>
     new Promise<void>((resolve) => {
@@ -28,7 +28,13 @@ export function startWorker(deps: PipelineDeps, pollMs: number, onError: (e: unk
       try {
         const req = claimNextApproved(deps.db);
         if (req) {
-          await processRequest(deps, req);
+          const controller = new AbortController();
+          active = { id: req.id, controller };
+          try {
+            await processRequest(deps, req, { signal: controller.signal });
+          } finally {
+            active = null;
+          }
           continue;
         }
       } catch (e) {
@@ -40,9 +46,18 @@ export function startWorker(deps: PipelineDeps, pollMs: number, onError: (e: unk
 
   return {
     wake: () => wakeUp?.(),
-    stop: async () => {
+    abort: (requestId: number, reason = 'Cancelada por el dueño.') => {
+      if (!active || active.id !== requestId) return false;
+      active.controller.abort({ kind: 'cancel', reason } satisfies AbortCause);
+      return true;
+    },
+    activeRequestId: () => active?.id ?? null,
+    stop: async (opts?: { abortActive?: boolean }) => {
       stopped = true;
       wakeUp?.();
+      if (opts?.abortActive && active) {
+        active.controller.abort({ kind: 'shutdown', reason: INTERRUPTED_REASON } satisfies AbortCause);
+      }
       await loop;
     },
   };

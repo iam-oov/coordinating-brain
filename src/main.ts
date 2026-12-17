@@ -5,7 +5,7 @@ import { createGoogleCodeExchange, createGoogleVerifier } from './google.ts';
 import type { GoogleAuth } from './google.ts';
 import { createPushNotifier } from './push/fcm.ts';
 import { buildServer } from './server.ts';
-import { requeueStuck, upsertApp } from './store.ts';
+import { recoverStuckRequests, upsertApp } from './store.ts';
 import { DynamicAgentRunner } from './worker/dynamicRunner.ts';
 import { brainSecretPaths } from './worker/runner.ts';
 import { DirectSandbox, SystemdSandbox } from './worker/sandbox.ts';
@@ -18,8 +18,13 @@ const db = openDb(config.dbPath);
 upsertApp(db, JEEP_OBD2);
 upsertApp(db, TALK_BUDDY);
 
-const requeued = requeueStuck(db);
-if (requeued) console.log(`${requeued} request(s) left running by a previous crash were queued again.`);
+const recovered = recoverStuckRequests(db);
+if (recovered.requeued) {
+  console.log(`${recovered.requeued} pushed request(s) left running by a previous crash were queued again for APK publish.`);
+}
+if (recovered.failed) {
+  console.log(`${recovered.failed} in-flight request(s) left running by a previous crash were marked failed.`);
+}
 
 const { webClientId, webClientSecret } = config.google;
 let google: GoogleAuth | undefined;
@@ -51,16 +56,26 @@ if (config.workerEnabled && !config.sandbox) {
   );
 }
 
-const server = buildServer({ config, db, google, push, wakeWorker: () => worker?.wake() });
+const server = buildServer({
+  config,
+  db,
+  google,
+  push,
+  wakeWorker: () => worker?.wake(),
+  abortWorker: (id, reason) => worker?.abort(id, reason) ?? false,
+});
 await server.listen({ port: config.port, host: config.host });
 console.log(
   `coordinating-brain listening on http://${config.host}:${config.port} (worker ${worker ? 'on' : 'off'}, push ${push.enabled ? 'fcm' : 'off'}, voice ${config.voice.geminiApiKey ? 'gemini-live' : 'off'})`,
 );
 
+let shuttingDown = false;
 async function shutdown(signal: string) {
-  console.log(`${signal}: shutting down after the current request…`);
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal}: shutting down and aborting any active unpushed build…`);
   await server.close();
-  await worker?.stop();
+  await worker?.stop({ abortActive: true });
   db.close();
   process.exit(0);
 }

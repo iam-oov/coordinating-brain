@@ -59,6 +59,7 @@ export interface VoiceSessionDeps {
   incomingCallId?: string;
   submitRequest: SubmitRequestFn;
   wakeWorker?: () => void;
+  abortWorker?: (requestId: number, reason?: string) => boolean;
   connector?: GeminiLiveConnector;
   farewellHangupDelayMs?: number;
   countdownHangupDelayMs?: number;
@@ -126,7 +127,7 @@ const VOICE_TOOLS: GeminiToolSpec[] = [
   },
   {
     name: 'decide_request',
-    description: 'Take action on a failed, discarded, or queued request by ID when the owner explicitly instructs you.',
+    description: 'Take action on a failed, discarded, queued, or running request by ID when the owner explicitly instructs you.',
     parameters: {
       type: 'object',
       properties: {
@@ -509,8 +510,11 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         };
       }
       if (action === 'discard' || action === 'reject') {
-        const changed = discardRequestById(db, target.id, reason || 'Descartada por voz.');
+        const discardReason = reason || 'Descartada por voz.';
+        const changed = discardRequestById(db, target.id, discardReason);
         if (changed) {
+          appendLog(db, target.id, discardReason);
+          deps.abortWorker?.(target.id, discardReason);
           hangupAfterTurn = { reason: 'request_discard', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
         }
         sendJson({

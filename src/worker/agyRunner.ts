@@ -1,5 +1,6 @@
 import type { AgyConfig } from '../config.ts';
-import { run, tail } from './exec.ts';
+import { DEFAULT_AGY_TIMEOUT_MINUTES } from '../config.ts';
+import { AbortedError, run, tail, throwIfAborted } from './exec.ts';
 import type { AgentRunner, ImplementInput, ImplementOutput } from './runner.ts';
 import { systemPrompt, userPrompt } from './runner.ts';
 
@@ -49,8 +50,12 @@ export class AgyCliRunner implements AgentRunner {
       this.config.model,
       ...effortArgs(this.config.model, this.config.effort),
       '--print-timeout',
-      '25m',
+      `${this.timeoutMinutes()}m`,
     ];
+  }
+
+  private timeoutMinutes(): number {
+    return this.config.timeoutMinutes > 0 ? this.config.timeoutMinutes : DEFAULT_AGY_TIMEOUT_MINUTES;
   }
 
   toSpanishArgs(text: string): string[] {
@@ -71,7 +76,8 @@ export class AgyCliRunner implements AgentRunner {
   }
 
   async implement(input: ImplementInput): Promise<AgyRunOutput> {
-    const out = await this.agy(input.cwd, this.args(input));
+    const minutes = this.timeoutMinutes();
+    const out = await this.agy(input.cwd, this.args(input), (minutes * 60 + 30) * 1000, input.signal);
     const refusal = out.text.split('\n').find((l) => l.trim().startsWith(REFUSAL));
     return {
       refused: refusal ? refusal.trim().slice(REFUSAL.length).trim() || 'Sin motivo.' : undefined,
@@ -82,22 +88,26 @@ export class AgyCliRunner implements AgentRunner {
     };
   }
 
-  async toSpanish(text: string, cwd: string): Promise<string> {
-    const out = await this.agy(cwd, this.toSpanishArgs(text));
+  async toSpanish(text: string, cwd: string, signal?: AbortSignal): Promise<string> {
+    const out = await this.agy(cwd, this.toSpanishArgs(text), 6 * 60 * 1000, signal);
     return out.text.slice(0, 1000);
   }
 
   private async agy(
     cwd: string,
     args: string[],
+    timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<{ text: string; costUsd?: number; inputTokens?: number; outputTokens?: number }> {
+    throwIfAborted(signal);
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       LANG: process.env.LANG ?? 'C.UTF-8',
     };
-    const r = await run(this.config.bin, args, { cwd, env, timeoutMs: 25 * 60 * 1000 });
-    if (r.timedOut) throw new Error('Antigravity CLI tardó demasiado (más de 25 min).');
+    const r = await run(this.config.bin, args, { cwd, env, timeoutMs, signal });
+    if (r.aborted || signal?.aborted) throw new AbortedError();
+    if (r.timedOut) throw new Error(`Antigravity CLI tardó demasiado (más de ${this.timeoutMinutes()} min).`);
     if (r.code !== 0 && !r.output.includes('{')) {
       throw new Error(`Antigravity CLI falló (código ${r.code}): ${tail(r.output, 1500)}`);
     }
