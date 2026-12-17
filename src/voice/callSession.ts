@@ -29,6 +29,9 @@ export type SubmitRequestFn = (
   opts?: { allowCore?: boolean; authorEmail?: string; authorName?: string },
 ) => { ok: true; request: Request } | { ok: false; error: string };
 
+const OUTPUT_PCM_BYTES_PER_MS = 48;
+const DEFAULT_PLAYBACK_MARGIN_MS = 500;
+
 const COUNTDOWN_CLOSING_RE =
   /\b(cuelgo|colgar[eé]|cierro|cerrar[eé]|se cerrar[aá]|hanging up|hang up|closing)\b.{0,32}\b(5|cinco|five)\s+(segundos?|seconds?)\b/i;
 
@@ -59,6 +62,7 @@ export interface VoiceSessionDeps {
   connector?: GeminiLiveConnector;
   farewellHangupDelayMs?: number;
   countdownHangupDelayMs?: number;
+  playbackMarginMs?: number;
 }
 
 const VOICE_TOOLS: GeminiToolSpec[] = [
@@ -270,13 +274,15 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
   let ended = false;
   let gemini: GeminiLiveSession | null = null;
   let hangupTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeHangupCancellable = false;
+  let activeHangup: { reason: string; delayMs: number; cancellable: boolean } | null = null;
   let pendingHangup: { reason: string; delayMs: number } | null = null;
-  let hangupAfterTurn: { reason: string; delayMs: number; cancellable: boolean } | null = null;
+  let hangupAfterTurn: { reason: string; delayMs: number; cancellable: boolean; ready: boolean; heardAgent: boolean } | null = null;
+  let playbackEndsAtMs = 0;
   let currentAgentTurn = '';
   let interruptedThisTurn = false;
   const farewellDelayMs = deps.farewellHangupDelayMs ?? 1400;
   const countdownDelayMs = deps.countdownHangupDelayMs ?? 5000;
+  const playbackMarginMs = deps.playbackMarginMs ?? DEFAULT_PLAYBACK_MARGIN_MS;
   const countdownSeconds = Math.max(1, Math.round(countdownDelayMs / 1000));
 
   const draftSnapshot = () => ({
@@ -285,19 +291,38 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
     items: draftItems.map((text, i) => ({ index: i + 1, text })),
   });
 
+  const remainingPlaybackMs = () => Math.max(0, playbackEndsAtMs - Date.now());
+
+  const recordAgentAudio = (byteLength: number) => {
+    if (byteLength <= 0) return;
+    const now = Date.now();
+    const durationMs = Math.ceil(byteLength / OUTPUT_PCM_BYTES_PER_MS);
+    playbackEndsAtMs = (playbackEndsAtMs > now ? playbackEndsAtMs : now + playbackMarginMs) + durationMs;
+  };
+
   const scheduleHangup = (reason: string, delayMs: number, cancellable: boolean) => {
     if (ended) return;
     if (hangupTimer) clearTimeout(hangupTimer);
-    activeHangupCancellable = cancellable;
-    hangupTimer = setTimeout(() => finalize(reason), delayMs);
+    activeHangup = { reason, delayMs, cancellable };
+    const totalDelayMs = remainingPlaybackMs() + delayMs;
+    hangupTimer = setTimeout(() => finalize(reason), totalDelayMs);
+  };
+
+  const deferHangupUntilTurnCompletes = () => {
+    if (activeHangup?.cancellable && hangupTimer) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+      hangupAfterTurn = { ...activeHangup, ready: true, heardAgent: true };
+      activeHangup = null;
+    }
   };
 
   const cancelAutoHangup = () => {
     hangupAfterTurn = null;
-    if (activeHangupCancellable && hangupTimer) {
+    if (activeHangup?.cancellable && hangupTimer) {
       clearTimeout(hangupTimer);
       hangupTimer = null;
-      activeHangupCancellable = false;
+      activeHangup = null;
     }
   };
 
@@ -417,7 +442,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         return { ok: false, error: res.error };
       }
       draftItems.length = 0;
-      hangupAfterTurn = { reason: 'request_submitted', delayMs: countdownDelayMs, cancellable: true };
+      hangupAfterTurn = { reason: 'request_submitted', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
       sendJson({
         type: 'tool_event',
         name: 'submit_request',
@@ -447,7 +472,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         const changed = retryRequestById(db, target.id);
         if (changed) {
           wakeWorker?.();
-          hangupAfterTurn = { reason: 'request_retry', delayMs: countdownDelayMs, cancellable: true };
+          hangupAfterTurn = { reason: 'request_retry', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
         }
         sendJson({
           type: 'tool_event',
@@ -468,7 +493,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         if (changed) {
           appendLog(db, target.id, notes ? `${FORCED_LOG_LINE} (${notes.slice(0, 140)})` : FORCED_LOG_LINE);
           wakeWorker?.();
-          hangupAfterTurn = { reason: 'request_force', delayMs: countdownDelayMs, cancellable: true };
+          hangupAfterTurn = { reason: 'request_force', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
         }
         sendJson({
           type: 'tool_event',
@@ -486,7 +511,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
       if (action === 'discard' || action === 'reject') {
         const changed = discardRequestById(db, target.id, reason || 'Descartada por voz.');
         if (changed) {
-          hangupAfterTurn = { reason: 'request_discard', delayMs: countdownDelayMs, cancellable: true };
+          hangupAfterTurn = { reason: 'request_discard', delayMs: countdownDelayMs, cancellable: true, ready: false, heardAgent: false };
         }
         sendJson({
           type: 'tool_event',
@@ -504,12 +529,12 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
     }
 
     if (tc.name === 'end_call') {
-      if (hangupAfterTurn?.cancellable) {
+      if (hangupAfterTurn?.cancellable || activeHangup?.cancellable) {
         return { ok: true, autoHangupInSeconds: countdownSeconds };
       }
       const reason = typeof tc.args.reason === 'string' && tc.args.reason.trim() ? tc.args.reason.trim() : 'completed';
       pendingHangup = { reason, delayMs: farewellDelayMs };
-      scheduleHangup(reason, Math.max(farewellDelayMs, 3500), false);
+      scheduleHangup(reason, Math.max(farewellDelayMs, 10_000), false);
       return { ok: true };
     }
 
@@ -526,6 +551,9 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
       onEvent(ev) {
         if (ended) return;
         if (ev.type === 'audio') {
+          recordAgentAudio(ev.pcm.length);
+          if (hangupAfterTurn?.ready) hangupAfterTurn.heardAgent = true;
+          deferHangupUntilTurnCompletes();
           if (clientWs.readyState === WebSocket.OPEN) {
             clientWs.send(ev.pcm, { binary: true });
           }
@@ -535,6 +563,8 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           transcriptLines.push(`${ev.role}: ${ev.text}`);
           if (ev.role === 'agent') {
             currentAgentTurn = currentAgentTurn ? `${currentAgentTurn} ${ev.text}` : ev.text;
+            if (hangupAfterTurn?.ready) hangupAfterTurn.heardAgent = true;
+            deferHangupUntilTurnCompletes();
           } else {
             cancelAutoHangup();
           }
@@ -544,6 +574,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
         if (ev.type === 'interrupted') {
           interruptedThisTurn = true;
           currentAgentTurn = '';
+          playbackEndsAtMs = 0;
           cancelAutoHangup();
           sendJson({ type: 'interrupted' });
           return;
@@ -554,7 +585,7 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
           currentAgentTurn = '';
           interruptedThisTurn = false;
           sendJson({ type: 'turn_complete' });
-          if (!wasInterrupted && hangupAfterTurn) {
+          if (!wasInterrupted && hangupAfterTurn?.ready && hangupAfterTurn.heardAgent) {
             const next = hangupAfterTurn;
             hangupAfterTurn = null;
             scheduleHangup(next.reason, next.delayMs, next.cancellable);
@@ -579,7 +610,11 @@ export async function runVoiceCallSession(clientWs: WebSocket, deps: VoiceSessio
               result: await executeTool(tc),
             })),
           ).then((results) => {
-            if (!ended) gemini?.sendToolResults(results);
+            if (ended) return;
+            if (hangupAfterTurn && !hangupAfterTurn.ready) {
+              hangupAfterTurn.ready = true;
+            }
+            gemini?.sendToolResults(results);
           });
         }
       },

@@ -677,3 +677,72 @@ test('disconnecting with unconfirmed draft items discards them without submittin
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   }
 });
+
+test('countdown waits for buffered 24kHz PCM audio playback to finish and ignores stale pre-response turn_complete', async () => {
+  const { config, db } = testSetup();
+  const voiceConfig = { ...config, voice: { ...config.voice, geminiApiKey: 'fake-key' } };
+  upsertApp(db, TALK_BUDDY);
+  const { WebSocketServer } = await import('ws');
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+
+  let liveOpts: GeminiLiveConnectOptions | null = null;
+  const fakeConnector = async (opts: GeminiLiveConnectOptions): Promise<GeminiLiveSession> => {
+    liveOpts = opts;
+    return { sendAudio() {}, sendText() {}, sendToolResults() {}, close() {} };
+  };
+
+  wss.on('connection', (ws) => {
+    void runVoiceCallSession(ws, {
+      db,
+      config: voiceConfig,
+      app: TALK_BUDDY,
+      callerEmail: ALLOWED_EMAIL,
+      callerName: 'Osvaldo',
+      submitRequest: (slug, text) => createRequest(db, { appSlug: slug, text }),
+      connector: fakeConnector,
+      countdownHangupDelayMs: 120,
+      playbackMarginMs: 40,
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const addr = wss.address();
+    assert.ok(addr && typeof addr === 'object');
+    const client = new WebSocket(`ws://127.0.0.1:${addr.port}`);
+    await new Promise<void>((resolve, reject) => {
+      client.on('error', reject);
+      client.on('message', (data, isBinary) => {
+        if (isBinary) return;
+        const parsed = JSON.parse(data.toString('utf8')) as { type?: string };
+        if (parsed.type === 'ready') resolve();
+      });
+    });
+    const closedPromise = new Promise<void>((resolve) => client.once('close', () => resolve()));
+
+    const opts = liveOpts!;
+    opts.onEvent({
+      type: 'tool_calls',
+      calls: [{ id: 's1', name: 'submit_request', args: { text: 'Cambiar color de botones', user_confirmed: true } }],
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // A stale turn_complete before the agent speaks the confirmation must NOT start the countdown
+    opts.onEvent({ type: 'turn_complete' });
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(client.readyState, WebSocket.OPEN);
+
+    // Agent streams 400ms of 24kHz 16-bit mono PCM (48 bytes/ms * 400ms = 19,200 bytes) in one burst + turn_complete
+    const startedAt = Date.now();
+    opts.onEvent({ type: 'audio', pcm: Buffer.alloc(48 * 400) });
+    opts.onEvent({ type: 'transcript', role: 'agent', text: 'Listo, si no necesitas nada más cuelgo en 5 segundos.' });
+    opts.onEvent({ type: 'turn_complete' });
+
+    await closedPromise;
+    const elapsedMs = Date.now() - startedAt;
+    // Must wait for 400ms audio + 40ms margin + 120ms countdown (~560ms total), not cut off after 120ms
+    assert.ok(elapsedMs >= 480, `expected audio drain + countdown >= 480ms, got ${elapsedMs}ms`);
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  }
+});
